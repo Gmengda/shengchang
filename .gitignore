@@ -1,0 +1,22 @@
+# 运行数据与用户资产（本机私有，含儿童声音数据，绝不入库）
+.data/
+generated/
+voice_assets/
+training/jobs/
+
+# 本机运行环境与模型引擎（体积巨大，按 README 说明安装）
+.tools/
+engines/
+
+# 训练中间产物
+training/sovits_v2proplus/work/
+training/sovits_v2proplus/ab_eval/
+
+# Python / Node 缓存
+__pycache__/
+*.pyc
+node_modules/
+
+# 系统文件
+Thumbs.db
+.DS_Store

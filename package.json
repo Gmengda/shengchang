@@ -1,0 +1,12 @@
+{
+  "name": "voice-foundry-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "本机运行的儿童声音克隆与中文配音工作台（GPT-SoVITS + SenseVoice + DeepSeek 朗读导演）",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js"
+  }
+}

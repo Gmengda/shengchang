@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>声场 · 儿童声音工作台</title>
+  <link rel="stylesheet" href="/public/styles.css">
+  <link rel="stylesheet" href="/public/history.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-mark">◒</div><div><strong>声场</strong><span>CHILD VOICE LAB</span></div></div>
+    <nav class="main-nav">
+      <button class="nav-item active" data-view="studio"><span>✦</span>创建配音</button>
+      <button class="nav-item" data-view="voices"><span>◉</span>我的声音</button>
+      <button class="nav-item" data-view="history"><span>▣</span>生成记录</button>
+    </nav>
+    <div class="side-bottom">
+      <div class="provider-dot"><i></i><span id="providerLabel">正在检查本地模型</span></div>
+      <button class="side-link" id="settingsBtn">⚙ 服务状态</button>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar"><div class="crumb">工作台 <span>/</span> 儿童声音数字孪生</div><div class="top-actions"><button class="icon-btn" title="本地免费模型">?</button><div class="avatar">家</div></div></header>
+    <section class="content" id="studioView">
+      <div class="page-intro"><div><p class="eyebrow">CHILD VOICE LAB · 01</p><h1>把孩子的声音<br><em>留在每一句话里</em></h1><p class="subcopy">上传家长授权的录音，创建一个只保存在本机的声音资产，再把生日祝福、成长寄语或故事交给它朗读。</p></div><div class="status-chip"><span class="pulse"></span><span id="modeText">正在检查 GPT-SoVITS</span></div></div>
+      <div class="workflow-tabs"><button class="workflow-tab active"><b>01</b><span><strong>创建孩子的声音</strong><small>自动清理并选取最清晰的人声片段</small></span></button><button class="workflow-tab"><b>02</b><span><strong>生成中文配音</strong><small>调节情绪、表现力和语速后下载</small></span></button></div>
+      <div class="work-grid">
+        <section class="panel source-panel" id="clonePanel">
+          <div class="panel-heading"><div><span class="panel-kicker">SOURCE AUDIO</span><h2>上传目标声音</h2></div><span class="step-no">A</span></div>
+          <div class="dropzone" id="dropzone"><input type="file" id="audioFile" accept="audio/*" hidden><div class="upload-icon">↑</div><strong>拖入录音，或点击选择</strong><span>建议 30 秒 - 3 分钟 · WAV / MP3 / M4A / 视频音轨</span><button class="text-button" id="browseBtn">选择文件</button></div>
+          <div class="file-preview hidden" id="filePreview"><div class="file-icon">♫</div><div class="file-meta"><strong id="fileName">—</strong><span id="fileInfo">—</span><div class="mini-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div><button class="remove-file" id="removeFile" title="移除文件">×</button></div>
+          <div class="field-row"><label>声音名称<input id="cloneName" value="宝宝原声"></label><label>参考台词（自动识别，可修改）<input id="promptText" placeholder="留空会自动识别最清晰片段"></label></div>
+          <label class="consent-row"><input type="checkbox" id="authorization"><span>我已获得录音本人或监护人的授权，仅将此声音用于本项目</span></label>
+          <button class="primary wide" id="cloneBtn"><span>✦</span>识别并创建声音</button>
+          <div class="quality-card hidden" id="qualityCard"><div><strong id="qualityScore">—</strong><span>音频质量</span></div><p id="qualityAdvice">—</p></div>
+          <p class="form-note">本机会自动识别参考台词，并从长录音中选取最多 3 段同源人声。不会上传到第三方平台。</p>
+        </section>
+        <section class="panel output-panel">
+          <div class="panel-heading"><div><span class="panel-kicker">VOICE ASSET</span><h2>当前声音</h2></div><button class="small-link" id="openVoices">查看声音库 →</button></div>
+          <div class="voice-card empty" id="voiceCard"><div class="voice-orb">◉</div><div class="voice-card-copy"><strong id="voiceTitle">还没有声音</strong><span id="voiceSubtitle">完成左侧上传后，声音会出现在这里</span></div><div class="current-voice-actions"><button class="optimize-button compact hidden" id="currentOptimizeBtn">一键高相似优化</button><span class="voice-badge" id="voiceBadge">等待创建</span></div><div class="optimization-current hidden" id="currentOptimizeStatus"></div></div>
+          <div class="script-heading"><div><span class="panel-kicker">SCRIPT</span><h2>让他这样说</h2></div><span class="char-count" id="charCount">0 / 2,000</span></div>
+          <textarea class="script-box" id="scriptText" maxlength="2000" placeholder="把稿子粘贴到这里……&#10;&#10;例如：今天是你的生日，爸爸妈妈希望你永远开心。"></textarea>
+          <div class="controls"><div class="control-block"><label>情绪</label><div class="segmented" id="emotionControl"><button class="selected ai-choice" data-value="AI判断">AI判断</button><button data-value="自然">自然</button><button data-value="温柔">温柔</button><button data-value="开心">开心</button><button data-value="悲伤">悲伤</button><button data-value="讲故事">故事</button><button data-value="哄睡">哄睡</button></div></div><div class="control-block slider-block"><label>表现力 <output id="styleValue">40</output></label><input id="styleSlider" type="range" min="0" max="100" value="40"></div><div class="control-block slider-block"><label>语速 <output id="speedValue">100</output></label><input id="speedSlider" type="range" min="94" max="106" value="100"></div></div>
+          <div class="output-actions"><button class="primary" id="speakBtn"><span>▶</span>AI 导演生成配音</button><button class="secondary" id="downloadBtn" disabled>↓ 下载音频</button></div>
+          <div class="generation-flow hidden" id="generationFlow" aria-live="polite">
+            <div class="flow-step" id="directorStep"><i>1</i><div><strong>DeepSeek 分析稿件</strong><span id="directorStepStatus">等待开始</span></div></div>
+            <span class="flow-arrow">→</span>
+            <div class="flow-step" id="localStep"><i>2</i><div><strong>本地生成音频</strong><span id="localStepStatus">等待开始</span></div></div>
+          </div>
+          <section class="reading-plan hidden" id="readingPlan" aria-live="polite">
+            <div class="reading-plan-head"><div><span class="panel-kicker">DEEPSEEK DIRECTOR</span><h3 id="readingPlanTitle">AI 朗读方案</h3></div><span class="plan-type" id="readingPlanType">—</span></div>
+            <p class="plan-summary" id="readingPlanSummary"></p>
+            <div class="plan-meta" id="readingPlanMeta"></div>
+            <div class="plan-segments" id="readingPlanSegments"></div>
+          </section>
+          <div class="result hidden" id="result"><audio controls id="audioPlayer"></audio><span id="resultLabel">已生成</span></div>
+        </section>
+      </div>
+    </section>
+    <section class="content secondary-view hidden" id="voicesView"><div class="page-intro compact"><div><p class="eyebrow">VOICE LIBRARY</p><h1>我的声音</h1><p class="subcopy">声音文件只保存在这台电脑。删除后会同时清理本地参考音频。</p></div><button class="primary" id="newVoiceBtn">＋ 新建声音</button></div><div class="voice-library" id="voiceLibrary"></div></section>
+    <section class="content secondary-view hidden" id="historyView"><div class="page-intro compact"><div><p class="eyebrow">GENERATIONS</p><h1>生成记录</h1><p class="subcopy">每次配音都会保存为可播放、可下载的本地文件。</p></div></div><div class="history-list" id="historyList"></div></section>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+<div class="modal hidden" id="settingsModal"><div class="modal-backdrop"></div><div class="modal-box"><button class="modal-close" id="closeSettings">×</button><p class="eyebrow">LOCAL MODEL</p><h2>服务状态</h2><p>当前版本只使用本机免费的 GPT-SoVITS 和 SenseVoice，不调用 ElevenLabs 等付费 API。第一次启动需要加载模型，RTX 3060 生成一条短句通常需要几十秒。</p><div class="provider-status"><span class="status-dot"></span><span id="modalStatus">正在检查模型文件</span></div><div class="setup-command">配音：GPT-SoVITS v2ProPlus<br>识别：SenseVoiceSmall · 本机 CPU<br>设备：本机 GPU · 单任务队列</div><button class="secondary wide" id="closeSettings2">知道了</button></div></div>
+<script src="/public/app.js"></script>
+</body>
+</html>

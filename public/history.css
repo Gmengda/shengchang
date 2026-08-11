@@ -1,0 +1,18 @@
+.history-download {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--teal);
+  padding: 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.history-delete,.voice-delete {
+  border: 0;
+  background: transparent;
+  color: #a45d55;
+  padding: 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.source-player { width: 150px; height: 30px; }
