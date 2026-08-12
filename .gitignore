@@ -17,6 +17,11 @@ __pycache__/
 *.pyc
 node_modules/
 
+# 环境与密钥（预防性排除）
+.env
+.env.*
+!.env.example
+
 # 系统文件
 Thumbs.db
 .DS_Store

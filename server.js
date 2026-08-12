@@ -17,11 +17,30 @@ const PYTHON = path.join(ROOT, '.tools', 'gpt-python', 'python.exe');
 const WORKER = path.join(ROOT, 'gpt_worker.py');
 const TRAINING_PIPELINE = path.join(ROOT, 'training', 'voice_pipeline.py');
 const TRAINING_JOBS = path.join(ROOT, 'training', 'jobs');
+const QWEN_PYTHON = path.join(ROOT, '.tools', 'qwen-venv', 'Scripts', 'python.exe');
+const DESIGN_SCRIPT = path.join(ROOT, 'voice_design.py');
+const DESIGN_MODEL_DIR = path.join(ROOT, 'engines', 'Qwen3-TTS-12Hz-1.7B-VoiceDesign');
+// 权重文件下载完成前以 .incomplete 临时名存在，两个都就位才算安装完成。
+const DESIGN_MODEL_MARKERS = [
+  path.join(DESIGN_MODEL_DIR, 'model.safetensors'),
+  path.join(DESIGN_MODEL_DIR, 'speech_tokenizer', 'model.safetensors'),
+];
+const DESIGN_JOBS = path.join(DATA, 'voice_design');
+const DESIGN_DEFAULT_TEXT = '这条路我走了三十年，青石板上的每一道裂纹都认得我。今天风停了，檐下的铃铛也安静下来。我把旧书摊开，慢慢讲一个很久以前的故事，讲到月亮爬上屋脊，讲到灯花落尽。';
 const MODEL_MARKER = path.join(ROOT, 'engines', 'GPT-SoVITS', 'GPT_SoVITS', 'pretrained_models', 's1v3.ckpt');
 const ASR_MARKER = path.join(ROOT, 'engines', 'GPT-SoVITS', 'tools', 'asr', 'models', 'SenseVoiceSmall', 'model.pt');
 const VOICE_ROOT = path.join(ROOT, 'voice_assets');
 const MODEL_VERSION = process.env.GPT_MODEL_VERSION || 'v2ProPlus';
-const SERVICE_BUILD = '2026-08-11.1';
+const SERVICE_BUILD = '2026-08-11.3';
+
+// 所有 Python 子进程共用的缓存目录：统一放 D 盘，避免模型/缓存默认写进 C 盘用户目录。
+const CACHE_ROOT = process.env.AI_CACHE_ROOT || 'D:\\AI-cache';
+const CACHE_ENV = {
+  HF_HOME: process.env.HF_HOME || path.join(CACHE_ROOT, 'huggingface'),
+  MODELSCOPE_CACHE: process.env.MODELSCOPE_CACHE || path.join(CACHE_ROOT, 'modelscope'),
+  TORCH_HOME: process.env.TORCH_HOME || path.join(CACHE_ROOT, 'torch'),
+  XDG_CACHE_HOME: process.env.XDG_CACHE_HOME || path.join(CACHE_ROOT, 'xdg'),
+};
 
 fs.mkdirSync(GENERATED, { recursive: true });
 fs.mkdirSync(DATA, { recursive: true });
@@ -29,6 +48,9 @@ fs.mkdirSync(VOICE_ROOT, { recursive: true });
 fs.mkdirSync(TRAINING_JOBS, { recursive: true });
 let workerProcess;
 let trainingProcess;
+let designProcess;
+let designJobId = '';
+let designStartedAt = '';
 let trainingVoiceId = '';
 let trainingStartedAt = '';
 let trainingRunId = '';
@@ -330,6 +352,40 @@ function voiceDirectory(voiceId) {
   return folder;
 }
 
+function healVoicePaths(voiceId, metadata) {
+  // 项目文件夹改名后，voice.json 里存的旧绝对路径会全部失效，
+  // 导致微调权重与参考音频加载不到。声音的所有文件都在自己的
+  // 资产目录内，按文件名重新锚定到当前目录即可恢复，并写回落盘。
+  const folder = voiceDirectory(voiceId);
+  let changed = false;
+  const heal = value => {
+    const raw = String(value || '').trim();
+    if (!raw) return value;
+    if (fs.existsSync(raw)) return raw;
+    const candidate = path.join(folder, path.basename(raw));
+    if (fs.existsSync(candidate)) { changed = true; return candidate; }
+    return value;
+  };
+  for (const key of ['sourcePath', 'referencePath', 'vitsWeightsPath']) {
+    if (metadata[key]) metadata[key] = heal(metadata[key]);
+  }
+  if (Array.isArray(metadata.auxReferencePaths)) {
+    metadata.auxReferencePaths = metadata.auxReferencePaths.map(heal);
+  }
+  if (metadata.fineTune && typeof metadata.fineTune === 'object' && metadata.fineTune.jobPath) {
+    const rawJob = String(metadata.fineTune.jobPath).trim();
+    if (rawJob && !fs.existsSync(rawJob)) {
+      const candidate = path.join(ROOT, 'training', 'jobs', voiceId);
+      if (fs.existsSync(candidate)) { metadata.fineTune.jobPath = candidate; changed = true; }
+    }
+  }
+  if (changed) {
+    writeJson(path.join(folder, 'voice.json'), metadata);
+    console.log(`[voice] ${voiceId} 的文件路径已按当前项目目录自动修复`);
+  }
+  return metadata;
+}
+
 function readVoiceMetadata(voiceId) {
   const file = path.join(voiceDirectory(voiceId), 'voice.json');
   if (!fs.existsSync(file)) throw Object.assign(new Error('音色不存在或已删除'), { statusCode: 404 });
@@ -337,7 +393,7 @@ function readVoiceMetadata(voiceId) {
   if (!metadata || metadata.type === 'evaluation' || metadata._pipelineEvaluation) {
     throw Object.assign(new Error('音色不存在或已删除'), { statusCode: 404 });
   }
-  return metadata;
+  return healVoicePaths(voiceId, metadata);
 }
 
 function voiceFineTuned(metadata) {
@@ -365,7 +421,7 @@ function voicesFromDisk() {
     if (!entry.isDirectory() || !validVoiceId(entry.name)) continue;
     const metadata = readJson(path.join(VOICE_ROOT, entry.name, 'voice.json'), null);
     if (metadata && typeof metadata === 'object' && metadata.type !== 'evaluation' && !metadata._pipelineEvaluation) {
-      voices.push(publicVoice(metadata));
+      voices.push(publicVoice(healVoicePaths(entry.name, metadata)));
     }
   }
   return voices.sort((left, right) => String(right.createdAt || '').localeCompare(String(left.createdAt || '')));
@@ -502,11 +558,11 @@ function gptInstalled() {
 }
 
 function startWorker() {
-  if (!gptInstalled() || workerProcess || workerSuppressed || currentTrainingJob()) return;
+  if (!gptInstalled() || workerProcess || workerSuppressed || currentTrainingJob() || currentDesignJob()) return;
   const child = spawn(PYTHON, [WORKER], {
     cwd: ROOT,
     windowsHide: true,
-    env: { ...process.env, GPT_WORKER_PORT: String(WORKER_PORT), GPT_MODEL_VERSION: MODEL_VERSION, NLTK_DATA: path.join(ROOT, '.tools', 'gpt-python', 'nltk_data'), MPLCONFIGDIR: path.join(DATA, 'matplotlib') },
+    env: { ...process.env, ...CACHE_ENV, GPT_WORKER_PORT: String(WORKER_PORT), GPT_MODEL_VERSION: MODEL_VERSION, NLTK_DATA: path.join(ROOT, '.tools', 'gpt-python', 'nltk_data'), MPLCONFIGDIR: path.join(DATA, 'matplotlib') },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   workerProcess = child;
@@ -524,8 +580,11 @@ function startWorker() {
 
 async function workerFetch(endpoint, options = {}, waitForReady = false) {
   const training = currentTrainingJob();
-  if (workerSuppressed || training) {
-    const message = training ? `正在优化“${training.voiceId}”，完成后会自动恢复配音` : '正在为高相似优化释放显存';
+  const design = currentDesignJob();
+  if (workerSuppressed || training || design) {
+    const message = training
+      ? `正在优化“${training.voiceId}”，完成后会自动恢复配音`
+      : design ? '正在设计新音色，完成后会自动恢复配音' : '正在为高相似优化释放显存';
     throw Object.assign(new Error(message), { statusCode: 409 });
   }
   activeWorkerRequests += 1;
@@ -563,13 +622,16 @@ async function workerFetch(endpoint, options = {}, waitForReady = false) {
 async function workerHealth() {
   if (!gptInstalled()) return { ready: false, state: 'not-installed', model: MODEL_VERSION };
   const training = currentTrainingJob();
-  if (training || workerSuppressed) {
+  const design = currentDesignJob();
+  if (training || design || workerSuppressed) {
     return {
       ready: false,
-      state: 'training',
+      state: design ? 'designing' : 'training',
       model: MODEL_VERSION,
       asrInstalled: fs.existsSync(ASR_MARKER),
-      error: training ? '高相似优化正在运行，完成后会自动恢复配音' : '正在释放显存以启动高相似优化',
+      error: training
+        ? '高相似优化正在运行，完成后会自动恢复配音'
+        : design ? '音色设计正在运行，完成后会自动恢复配音' : '正在释放显存以启动高相似优化',
     };
   }
   try {
@@ -583,6 +645,7 @@ async function workerHealth() {
 function inferenceBusyMessage() {
   const training = currentTrainingJob();
   if (training) return `正在优化“${training.voiceId}”，完成后会自动恢复配音`;
+  if (currentDesignJob()) return '正在设计新音色，完成后会自动恢复配音';
   if (workerSuppressed || workerRestartTimer) return '本地推理进程正在恢复，请稍后再试';
   return '';
 }
@@ -645,6 +708,9 @@ async function startOptimization(voiceId) {
     if (running.voiceId === voiceId) return optimizationStatus(voiceId);
     throw Object.assign(new Error('显卡正在优化另一个声音，请等待它完成'), { statusCode: 409 });
   }
+  if (currentDesignJob()) {
+    throw Object.assign(new Error('正在设计新音色，完成后再开始优化'), { statusCode: 409 });
+  }
   if (workerRestartTimer) {
     throw Object.assign(new Error('本地推理进程正在恢复，请稍后再开始优化'), { statusCode: 409 });
   }
@@ -684,6 +750,7 @@ async function startOptimization(voiceId) {
         detached: true,
         env: {
           ...process.env,
+          ...CACHE_ENV,
           GPT_WORKER_PORT: String(WORKER_PORT),
           GPT_MODEL_VERSION: MODEL_VERSION,
           NLTK_DATA: path.join(ROOT, '.tools', 'gpt-python', 'nltk_data'),
@@ -773,6 +840,159 @@ async function startOptimization(voiceId) {
     trainingStartedAt = '';
     trainingRunId = '';
     optimizationReserved = false;
+    workerSuppressed = false;
+    startWorker();
+    throw error;
+  }
+}
+
+function designInstalled() {
+  return fs.existsSync(QWEN_PYTHON) && fs.existsSync(DESIGN_SCRIPT) && DESIGN_MODEL_MARKERS.every(marker => fs.existsSync(marker));
+}
+
+function currentDesignJob() {
+  if (designProcess && designProcess.exitCode === null && designJobId) {
+    return { jobId: designJobId, pid: designProcess.pid, startedAt: designStartedAt };
+  }
+  return null;
+}
+
+function designStatus(jobId) {
+  const status = readJson(path.join(DESIGN_JOBS, jobId, 'status.json'), null);
+  if (!status) return { jobId, state: 'not_found', progress: 0, message: '设计任务不存在' };
+  const active = currentDesignJob();
+  if (status.state === 'running' && active?.jobId !== jobId) {
+    return { jobId, state: 'failed', stage: 'failed', progress: 100, message: '设计进程已中断，请重新生成' };
+  }
+  return {
+    jobId,
+    state: String(status.state || 'running'),
+    stage: String(status.stage || ''),
+    progress: Math.max(0, Math.min(100, Number(status.progress) || 0)),
+    message: String(status.message || ''),
+    durationSeconds: status.durationSeconds || null,
+    device: status.device || null,
+    sampleText: status.sampleText || null,
+    audioUrl: status.state === 'completed' ? `/api/voice-design/${jobId}/audio` : null,
+  };
+}
+
+async function startVoiceDesign(description, sampleText) {
+  if (!designInstalled()) {
+    throw Object.assign(new Error('音色设计引擎未安装（缺少 Qwen3-TTS VoiceDesign 模型）'), { statusCode: 503 });
+  }
+  if (currentTrainingJob()) {
+    throw Object.assign(new Error('显卡正在优化声音，等它完成后再设计音色'), { statusCode: 409 });
+  }
+  if (currentDesignJob()) {
+    throw Object.assign(new Error('已有一个音色设计正在进行'), { statusCode: 409 });
+  }
+  if (workerRestartTimer) {
+    throw Object.assign(new Error('本地推理进程正在恢复，请稍后再试'), { statusCode: 409 });
+  }
+  if (activeGenerationRequests > 0) {
+    throw Object.assign(new Error('当前配音正在进行，完成后再设计音色'), { statusCode: 409 });
+  }
+
+  // 与高相似优化一致：设计模型和推理 worker 共用同一块显卡，先压制并
+  // 停掉 worker 释放显存，设计进程退出后自动恢复。
+  workerSuppressed = true;
+  const requestDeadline = Date.now() + 5000;
+  while (activeWorkerRequests > 0 && Date.now() < requestDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  if (activeWorkerRequests > 0) {
+    workerSuppressed = false;
+    throw Object.assign(new Error('当前有配音或声音分析任务，完成后再设计音色'), { statusCode: 409 });
+  }
+  try {
+    await stopWorker();
+    const jobId = crypto.randomUUID();
+    const jobDir = path.join(DESIGN_JOBS, jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    try {
+      const cutoff = Date.now() - 7 * 24 * 3600 * 1000;
+      for (const entry of fs.readdirSync(DESIGN_JOBS, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === jobId) continue;
+        const folder = path.join(DESIGN_JOBS, entry.name);
+        if (fs.statSync(folder).mtimeMs < cutoff) fs.rmSync(folder, { recursive: true, force: true });
+      }
+    } catch { /* 旧样本清理失败不影响本次设计 */ }
+    writeJson(path.join(jobDir, 'status.json'), {
+      schemaVersion: 1,
+      state: 'running',
+      stage: 'queued',
+      progress: 2,
+      message: '正在释放显存并启动音色设计',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const logFd = fs.openSync(path.join(DATA, 'voice-design.log'), 'a');
+    let child;
+    try {
+      child = spawn(QWEN_PYTHON, [DESIGN_SCRIPT, '--description', description, '--text', sampleText, '--job-dir', jobDir], {
+        cwd: ROOT,
+        shell: false,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          ...CACHE_ENV,
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+          PYTORCH_CUDA_ALLOC_CONF: process.env.PYTORCH_CUDA_ALLOC_CONF || 'expandable_segments:True',
+        },
+        stdio: ['ignore', logFd, logFd],
+      });
+    } finally {
+      fs.closeSync(logFd);
+    }
+    designProcess = child;
+    designJobId = jobId;
+    designStartedAt = new Date().toISOString();
+    let finished = false;
+    const finish = (error, code, signal) => {
+      if (finished) return;
+      finished = true;
+      try {
+        const statusFile = path.join(jobDir, 'status.json');
+        const current = readJson(statusFile, null);
+        if (!current || !['completed', 'failed'].includes(current.state)) {
+          writeJson(statusFile, {
+            ...(current || {}),
+            schemaVersion: 1,
+            state: 'failed',
+            stage: 'failed',
+            progress: 100,
+            message: error ? `设计进程无法启动：${error.message}` : `音色设计异常结束（${code ?? signal ?? 'unknown'}）`,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } catch (statusError) {
+        process.stderr.write(`[Voice design] failed to persist terminal status: ${statusError.message}\n`);
+      } finally {
+        if (designProcess === child) {
+          designProcess = undefined;
+          designJobId = '';
+          designStartedAt = '';
+        }
+        workerSuppressed = true;
+        const restartToken = ++workerRestartToken;
+        clearTimeout(workerRestartTimer);
+        workerRestartTimer = setTimeout(() => {
+          if (restartToken !== workerRestartToken) return;
+          workerRestartTimer = undefined;
+          workerSuppressed = false;
+          if (!currentTrainingJob() && !currentDesignJob()) startWorker();
+        }, 2500);
+      }
+    };
+    child.once('error', error => finish(error));
+    child.once('exit', (code, signal) => finish(null, code, signal));
+    return { jobId, state: 'running', stage: 'queued', progress: 2, message: '音色设计已开始' };
+  } catch (error) {
+    designProcess = undefined;
+    designJobId = '';
+    designStartedAt = '';
     workerSuppressed = false;
     startWorker();
     throw error;
@@ -923,6 +1143,23 @@ async function api(req, res, pathname) {
       return json(res, 200, { deleted: true, id });
     }
 
+    const designStatusMatch = pathname.match(/^\/api\/voice-design\/([a-f0-9-]{36})\/status$/);
+    if (designStatusMatch && req.method === 'GET') {
+      return json(res, 200, designStatus(designStatusMatch[1]));
+    }
+
+    const designAudioMatch = pathname.match(/^\/api\/voice-design\/([a-f0-9-]{36})\/audio$/);
+    if (designAudioMatch && req.method === 'GET') {
+      const file = path.join(DESIGN_JOBS, designAudioMatch[1], 'design.wav');
+      let audioSize;
+      try { audioSize = fs.statSync(file).size; } catch { return json(res, 404, { error: '设计样本不存在' }); }
+      return streamFile(res, file, {
+        'Content-Type': 'audio/wav',
+        'Content-Length': audioSize,
+        'Cache-Control': 'no-store',
+      }, '设计样本不存在');
+    }
+
     if (pathname.startsWith('/api/download/')) {
       const id = path.basename(pathname);
       const file = fileForGenerated(id);
@@ -937,6 +1174,16 @@ async function api(req, res, pathname) {
     if (optimizationMatch && req.method === 'POST') {
       const result = await startOptimization(optimizationMatch[1]);
       return json(res, 202, result);
+    }
+
+    if (pathname === '/api/voice-design' && req.method === 'POST') {
+      const description = String(input.description || '').trim();
+      const sampleText = String(input.text || '').trim() || DESIGN_DEFAULT_TEXT;
+      if (description.length < 4) return json(res, 400, { error: '请用至少 4 个字描述想要的音色' });
+      if (description.length > 200) return json(res, 400, { error: '音色描述请控制在 200 字以内' });
+      if (sampleText.length < 10 || sampleText.length > 300) return json(res, 400, { error: '试读台词请控制在 10-300 字' });
+      const started = await startVoiceDesign(description, sampleText);
+      return json(res, 202, started);
     }
 
     if (pathname === '/api/deepseek/config' && req.method === 'POST') {
@@ -965,7 +1212,9 @@ async function api(req, res, pathname) {
       if (!input.audioBase64) return json(res, 400, { error: '缺少音频文件' });
       if (input.authorized !== true) return json(res, 400, { error: '请确认你已获得录音本人或监护人的授权' });
       input.createdAt = new Date().toISOString();
-      const { response, payload } = await workerFetch('/clone', { method: 'POST', body: JSON.stringify(input) });
+      // waitForReady：音色设计结束后 worker 需要重新加载模型，
+      // 此时的克隆请求应等待就绪而不是立刻报“模型正在加载”。
+      const { response, payload } = await workerFetch('/clone', { method: 'POST', body: JSON.stringify(input) }, true);
       return json(res, response.ok ? 200 : 400, response.ok ? payload : { error: payload.error || '声音分析失败' });
     }
 

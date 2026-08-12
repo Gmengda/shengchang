@@ -171,7 +171,7 @@ async function checkStatus() {
     $('providerLabel').textContent = text;
     $('modeText').textContent = ready ? `本地 ${state.provider.model}` : (installed ? '模型加载中' : '等待模型文件');
     $('modalStatus').textContent = ready ? `配音已就绪 · ${state.provider.model}${state.provider.asrInstalled ? ' · 自动台词识别已安装' : ''}` : (state.provider.error || (installed ? '模型正在加载，首次需要几分钟' : '模型文件尚未安装'));
-    document.querySelector('.provider-dot i').style.background = ready ? '#d9ee8a' : '#e4a45e';
+    document.querySelector('.provider-dot i').style.background = ready ? '#cfae6a' : '#8a8276';
   } catch (error) {
     $('providerLabel').textContent = '本地服务未连接';
     $('modeText').textContent = '服务未连接';
@@ -582,6 +582,107 @@ async function generateSpeech() {
   finally { button.disabled = false; button.innerHTML = '<span>▶</span>AI 导演生成配音'; }
 }
 
+const design = { jobId: null, timer: null };
+
+function designProgressMarkup(status) {
+  const progress = Math.max(0, Math.min(100, Number(status.progress) || 0));
+  return `<div class="optimize-meta"><span>${escapeHtml(status.message || '正在设计音色')}</span><strong>${progress}%</strong></div><div class="optimize-track"><i style="width:${progress}%"></i></div>`;
+}
+
+function stopDesignPoll() {
+  clearTimeout(design.timer);
+  design.timer = null;
+}
+
+function resetDesignButton(label = '<span>✦</span>生成设计样本') {
+  $('designGenerateBtn').disabled = false;
+  $('designGenerateBtn').innerHTML = label;
+}
+
+async function pollDesign() {
+  if (!design.jobId) return;
+  try {
+    const status = await request(`/api/voice-design/${design.jobId}/status`);
+    if (status.state === 'completed') {
+      stopDesignPoll();
+      $('designProgress').classList.add('hidden');
+      $('designResult').classList.remove('hidden');
+      $('designAudio').src = status.audioUrl;
+      resetDesignButton('<span>✦</span>重新生成设计样本');
+      toast(status.message || '设计样本已生成，先试听再决定是否采用');
+      return;
+    }
+    if (status.state === 'failed' || status.state === 'not_found') {
+      stopDesignPoll();
+      $('designProgress').innerHTML = `<span class="optimize-detail error">${escapeHtml(status.message || '音色设计失败')}</span>`;
+      resetDesignButton();
+      toast(status.message || '音色设计失败');
+      return;
+    }
+    $('designProgress').classList.remove('hidden');
+    $('designProgress').innerHTML = designProgressMarkup(status);
+    design.timer = setTimeout(pollDesign, 2000);
+  } catch {
+    // 状态请求偶发失败不代表设计中断，继续轮询
+    design.timer = setTimeout(pollDesign, 3000);
+  }
+}
+
+async function startDesign() {
+  const description = $('designDescription').value.trim();
+  const text = $('designText').value.trim();
+  if (description.length < 4) return toast('请用至少 4 个字描述想要的音色');
+  const button = $('designGenerateBtn');
+  button.disabled = true;
+  button.innerHTML = '◌ 正在启动设计…';
+  stopDesignPoll();
+  $('designResult').classList.add('hidden');
+  $('designProgress').classList.remove('hidden');
+  $('designProgress').innerHTML = designProgressMarkup({ progress: 2, message: '正在释放显存并启动音色设计' });
+  try {
+    const started = await request('/api/voice-design', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ description, text }) });
+    design.jobId = started.jobId;
+    button.innerHTML = '◌ 设计进行中…';
+    design.timer = setTimeout(pollDesign, 2000);
+  } catch (error) {
+    $('designProgress').classList.add('hidden');
+    resetDesignButton();
+    toast(error.message);
+  }
+}
+
+async function adoptDesign() {
+  if (!design.jobId) return toast('请先生成设计样本');
+  const name = $('designName').value.trim() || '设计音色';
+  const button = $('designAdoptBtn');
+  button.disabled = true;
+  button.textContent = '正在创建声音…';
+  try {
+    const audioResponse = await fetch(`/api/voice-design/${design.jobId}/audio`);
+    if (!audioResponse.ok) throw new Error('设计样本不存在，请重新生成');
+    const blob = await audioResponse.blob();
+    const result = await request('/api/clone', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      audioBase64: await fileBase64(blob),
+      mime: 'audio/wav',
+      filename: 'voice-design.wav',
+      name,
+      promptText: '',
+      authorized: true,
+    }) });
+    state.currentVoice = result;
+    await loadData();
+    updateVoiceCard();
+    $('designModal').classList.add('hidden');
+    showView('studio');
+    toast(`“${result.name}”已创建。想更像可以在声音库里跑一键高相似优化`);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = '采用为正式声音';
+  }
+}
+
 document.querySelectorAll('.nav-item').forEach(item => item.onclick = () => showView(item.dataset.view));
 $('browseBtn').onclick = () => $('audioFile').click();
 $('dropzone').onclick = event => { if (event.target.id !== 'browseBtn') $('audioFile').click(); };
@@ -610,6 +711,10 @@ $('speakBtn').onclick = generateSpeech;
 $('currentOptimizeBtn').onclick = () => {
   if (state.currentVoice) optimizeVoice(state.currentVoice.voiceId);
 };
+$('openDesignBtn').onclick = () => { $('designModal').classList.remove('hidden'); $('designDescription').focus(); };
+$('closeDesign').onclick = $('designBackdrop').onclick = () => $('designModal').classList.add('hidden');
+$('designGenerateBtn').onclick = startDesign;
+$('designAdoptBtn').onclick = adoptDesign;
 $('settingsBtn').onclick = () => { $('settingsModal').classList.remove('hidden'); checkStatus(); };
 $('closeSettings').onclick = $('closeSettings2').onclick = () => $('settingsModal').classList.add('hidden');
 $('openVoices').onclick = () => showView('voices');

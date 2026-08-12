@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "state": "completed",
+  "stage": "completed",
+  "progress": 100,
+  "message": "设计完成（GPU 生成，23.2 秒）",
+  "createdAt": "2026-08-11T15:04:17.028473+00:00",
+  "updatedAt": "2026-08-11T15:06:45.042412+00:00",
+  "resultFile": "design.wav",
+  "sampleRate": 24000,
+  "durationSeconds": 23.2,
+  "device": "GPU",
+  "description": "苍老沙哑、饱经风霜的年迈男声，穷书生的斯文书卷气，语速缓慢，带一点沧桑的叹息感",
+  "sampleText": "这条路我走了三十年，青石板上的每一道裂纹都认得我。今天风停了，檐下的铃铛也安静下来。我把旧书摊开，慢慢讲一个很久以前的故事，讲到月亮爬上屋脊，讲到灯花落尽。"
+}

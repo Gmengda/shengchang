@@ -13,6 +13,10 @@ npm.cmd start
 
 然后打开 <http://localhost:4181/>。
 
+## 关闭
+
+直接双击 `关闭AI配音.cmd`。它会按顺序停掉本项目的主服务（node）、推理/训练/音色设计子进程（python）和后台控制台窗口，并确认 4181/4182 端口已释放；不会影响电脑上其他无关的 node 或 python 程序。
+
 服务日志写入 `.data\server.log` 和 `.data\server.err.log`，单个文件超过 5 MB 时会在下次启动时自动滚动为同名 `.old` 文件。
 
 ## 架构

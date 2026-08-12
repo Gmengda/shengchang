@@ -5,12 +5,11 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>声场 · 儿童声音工作台</title>
   <link rel="stylesheet" href="/public/styles.css">
-  <link rel="stylesheet" href="/public/history.css">
 </head>
 <body>
 <div class="app-shell">
   <aside class="sidebar">
-    <div class="brand"><div class="brand-mark">◒</div><div><strong>声场</strong><span>CHILD VOICE LAB</span></div></div>
+    <div class="brand"><div class="brand-mark">声</div><div><strong>声场</strong><span>CHILD VOICE LAB</span></div></div>
     <nav class="main-nav">
       <button class="nav-item active" data-view="studio"><span>✦</span>创建配音</button>
       <button class="nav-item" data-view="voices"><span>◉</span>我的声音</button>
@@ -31,6 +30,7 @@
           <div class="panel-heading"><div><span class="panel-kicker">SOURCE AUDIO</span><h2>上传目标声音</h2></div><span class="step-no">A</span></div>
           <div class="dropzone" id="dropzone"><input type="file" id="audioFile" accept="audio/*" hidden><div class="upload-icon">↑</div><strong>拖入录音，或点击选择</strong><span>建议 30 秒 - 3 分钟 · WAV / MP3 / M4A / 视频音轨</span><button class="text-button" id="browseBtn">选择文件</button></div>
           <div class="file-preview hidden" id="filePreview"><div class="file-icon">♫</div><div class="file-meta"><strong id="fileName">—</strong><span id="fileInfo">—</span><div class="mini-wave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div><button class="remove-file" id="removeFile" title="移除文件">×</button></div>
+          <p class="design-entry">没有合适的录音？<button class="text-button" id="openDesignBtn">用文字描述设计一个音色 →</button></p>
           <div class="field-row"><label>声音名称<input id="cloneName" value="宝宝原声"></label><label>参考台词（自动识别，可修改）<input id="promptText" placeholder="留空会自动识别最清晰片段"></label></div>
           <label class="consent-row"><input type="checkbox" id="authorization"><span>我已获得录音本人或监护人的授权，仅将此声音用于本项目</span></label>
           <button class="primary wide" id="cloneBtn"><span>✦</span>识别并创建声音</button>
@@ -64,6 +64,23 @@
   </main>
 </div>
 <div class="toast" id="toast"></div>
+<div class="modal hidden" id="designModal">
+  <div class="modal-backdrop" id="designBackdrop"></div>
+  <div class="modal-box design-box">
+    <button class="modal-close" id="closeDesign">×</button>
+    <p class="eyebrow">VOICE DESIGN</p>
+    <h2>用文字设计音色</h2>
+    <p>描述想要的声音，本机 AI 凭空生成一段设计样本；满意后一键转成正式声音资产，之后照常配音与优化。设计期间配音会暂停几分钟。</p>
+    <label class="design-label">音色描述<textarea id="designDescription" maxlength="200" rows="2" placeholder="例：苍老沙哑、饱经风霜的年迈男声，语速缓慢，带读书人的斯文气"></textarea></label>
+    <label class="design-label">试读台词（设计样本会朗读这段话）<textarea id="designText" maxlength="300" rows="3">这条路我走了三十年，青石板上的每一道裂纹都认得我。今天风停了，檐下的铃铛也安静下来。我把旧书摊开，慢慢讲一个很久以前的故事，讲到月亮爬上屋脊，讲到灯花落尽。</textarea></label>
+    <button class="primary wide" id="designGenerateBtn"><span>✦</span>生成设计样本</button>
+    <div class="optimization-current design-progress hidden" id="designProgress"></div>
+    <div class="design-result hidden" id="designResult">
+      <audio controls id="designAudio"></audio>
+      <div class="design-adopt"><input id="designName" placeholder="给这个音色起名，例：穷书生"><button class="primary" id="designAdoptBtn">采用为正式声音</button></div>
+    </div>
+  </div>
+</div>
 <div class="modal hidden" id="settingsModal"><div class="modal-backdrop"></div><div class="modal-box"><button class="modal-close" id="closeSettings">×</button><p class="eyebrow">LOCAL MODEL</p><h2>服务状态</h2><p>当前版本只使用本机免费的 GPT-SoVITS 和 SenseVoice，不调用 ElevenLabs 等付费 API。第一次启动需要加载模型，RTX 3060 生成一条短句通常需要几十秒。</p><div class="provider-status"><span class="status-dot"></span><span id="modalStatus">正在检查模型文件</span></div><div class="setup-command">配音：GPT-SoVITS v2ProPlus<br>识别：SenseVoiceSmall · 本机 CPU<br>设备：本机 GPU · 单任务队列</div><button class="secondary wide" id="closeSettings2">知道了</button></div></div>
 <script src="/public/app.js"></script>
 </body>

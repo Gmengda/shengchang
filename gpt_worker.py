@@ -1124,6 +1124,66 @@ def delete_voice(voice_id: str):
     return {"deleted": True, "voiceId": voice_id}
 
 
+def _seed_set_rank(item: dict[str, Any]) -> tuple[Any, ...]:
+    return (item["qualityPassed"], item["passedCount"], item["cadenceInRange"], item["score"])
+
+
+def _assemble_seed_set(seed: int, current_chunks: list[dict[str, Any]], text: str) -> dict[str, Any]:
+    """Score one complete reading (a seed set) with the shared quality gates."""
+    weights = [max(1, _content_units(item["text"])) for item in current_chunks]
+    similarities = [item["quality"]["similarity"] for item in current_chunks]
+    weighted_similarity = float(np.average(similarities, weights=weights))
+    minimum_similarity = min(similarities)
+    embeddings = [item["quality"].get("_speakerEmbedding") for item in current_chunks]
+    valid_embeddings = [embedding for embedding in embeddings if embedding is not None]
+    if len(valid_embeddings) > 1:
+        stacked_embeddings = torch.stack(valid_embeddings)
+        pairwise = stacked_embeddings @ stacked_embeddings.T
+        indices = torch.triu_indices(len(valid_embeddings), len(valid_embeddings), offset=1)
+        consistency = float(pairwise[indices[0], indices[1]].min().item())
+    else:
+        consistency = 1.0
+    passed_count = sum(bool(item["quality"]["passed"]) for item in current_chunks)
+    set_speed = float(np.average(
+        [item["speedFactor"] for item in current_chunks],
+        weights=weights,
+    ))
+    set_sample_rate, set_audio, text_validation = _validate_generated_set(
+        current_chunks,
+        text,
+        set_speed,
+    )
+    cadence_seconds_per_character = sum(
+        float(item["quality"]["duration"]) for item in current_chunks
+    ) / max(1, sum(weights))
+    cadence_in_range = 0.20 <= cadence_seconds_per_character <= 0.36
+    quality_passed = (
+        passed_count == len(current_chunks)
+        and consistency >= 0.85
+        and text_validation["passed"]
+        and cadence_seconds_per_character <= 0.38
+    )
+    error_penalty = float(text_validation.get("characterErrorRate") or 0.0) * 0.20
+    cadence_penalty = abs(cadence_seconds_per_character - 0.28) * 0.65
+    set_score = minimum_similarity * 0.55 + weighted_similarity * 0.30 + consistency * 0.15 - error_penalty - cadence_penalty
+    return {
+        "seed": seed,
+        "chunks": current_chunks,
+        "weightedSimilarity": weighted_similarity,
+        "minimumSimilarity": minimum_similarity,
+        "consistency": consistency,
+        "passedCount": passed_count,
+        "qualityPassed": quality_passed,
+        "score": set_score,
+        "sampleRate": set_sample_rate,
+        "audio": set_audio,
+        "speed": set_speed,
+        "textValidation": text_validation,
+        "cadenceSecondsPerCharacter": cadence_seconds_per_character,
+        "cadenceInRange": cadence_in_range,
+    }
+
+
 @app.post("/speech")
 def speech(payload: dict[str, Any]):
     if pipeline is None:
@@ -1179,6 +1239,7 @@ def speech(payload: dict[str, Any]):
             return JSONResponse({"error": "文本中没有可朗读内容"}, status_code=400)
         seed_sets: list[dict[str, Any]] = []
         seed_set_errors: list[str] = []
+        repaired_segments: list[int] = []
         total_attempts = 0
         voice_seeds = [42, 1701] if evaluation_mode else [42, 1701, 20260719, 314159]
         with inference_lock:
@@ -1223,67 +1284,78 @@ def speech(payload: dict[str, Any]):
                     seed_set_errors.append(f"种子 {voice_seed}：{type(seed_exc).__name__}: {seed_exc}")
                     continue
 
-                weights = [max(1, _content_units(item["text"])) for item in current_chunks]
-                similarities = [item["quality"]["similarity"] for item in current_chunks]
-                weighted_similarity = float(np.average(similarities, weights=weights))
-                minimum_similarity = min(similarities)
-                embeddings = [item["quality"].get("_speakerEmbedding") for item in current_chunks]
-                valid_embeddings = [embedding for embedding in embeddings if embedding is not None]
-                if len(valid_embeddings) > 1:
-                    stacked_embeddings = torch.stack(valid_embeddings)
-                    pairwise = stacked_embeddings @ stacked_embeddings.T
-                    indices = torch.triu_indices(len(valid_embeddings), len(valid_embeddings), offset=1)
-                    consistency = float(pairwise[indices[0], indices[1]].min().item())
-                else:
-                    consistency = 1.0
-                passed_count = sum(bool(item["quality"]["passed"]) for item in current_chunks)
-                set_speed = float(np.average(
-                    [item["speedFactor"] for item in current_chunks],
-                    weights=weights,
-                ))
-                set_sample_rate, set_audio, text_validation = _validate_generated_set(
-                    current_chunks,
-                    text,
-                    set_speed,
-                )
-                cadence_seconds_per_character = sum(
-                    float(item["quality"]["duration"]) for item in current_chunks
-                ) / max(1, sum(weights))
-                cadence_in_range = 0.20 <= cadence_seconds_per_character <= 0.36
-                quality_passed = (
-                    passed_count == len(current_chunks)
-                    and consistency >= 0.85
-                    and text_validation["passed"]
-                    and cadence_seconds_per_character <= 0.38
-                )
-                error_penalty = float(text_validation.get("characterErrorRate") or 0.0) * 0.20
-                cadence_penalty = abs(cadence_seconds_per_character - 0.28) * 0.65
-                set_score = minimum_similarity * 0.55 + weighted_similarity * 0.30 + consistency * 0.15 - error_penalty - cadence_penalty
-                seed_sets.append({
-                    "seed": voice_seed,
-                    "chunks": current_chunks,
-                    "weightedSimilarity": weighted_similarity,
-                    "minimumSimilarity": minimum_similarity,
-                    "consistency": consistency,
-                    "passedCount": passed_count,
-                    "qualityPassed": quality_passed,
-                    "score": set_score,
-                    "sampleRate": set_sample_rate,
-                    "audio": set_audio,
-                    "speed": set_speed,
-                    "textValidation": text_validation,
-                    "cadenceSecondsPerCharacter": cadence_seconds_per_character,
-                    "cadenceInRange": cadence_in_range,
-                })
+                seed_sets.append(_assemble_seed_set(voice_seed, current_chunks, text))
+                first_set = seed_sets[-1]
+                # 首套候选已全项通过且每项指标都留有余量时直接采用，
+                # 跳过后续整套合成；常见场景下的生成时间约减半。
+                if (
+                    not evaluation_mode
+                    and seed_index == 0
+                    and first_set["qualityPassed"]
+                    and first_set["textValidation"]["available"]
+                    and float(first_set["textValidation"]["characterErrorRate"] or 0.0) <= 0.05
+                    and first_set["minimumSimilarity"] >= 0.84
+                    and first_set["consistency"] >= 0.90
+                    and first_set["cadenceInRange"]
+                ):
+                    break
+
+            # 定点修复：最佳候选套里只有少数分段未过门槛时，用更保守的
+            # 采样只重生这些分段，避免整套报废或让用户整体重试。
+            if not evaluation_mode and seed_sets:
+                best_index = max(range(len(seed_sets)), key=lambda i: _seed_set_rank(seed_sets[i]))
+                best_preview = seed_sets[best_index]
+                failed_indices = [
+                    index for index, item in enumerate(best_preview["chunks"])
+                    if not item["quality"]["passed"]
+                ]
+                if (
+                    not best_preview["qualityPassed"]
+                    and failed_indices
+                    and len(failed_indices) * 2 <= len(best_preview["chunks"])
+                ):
+                    for chunk_index in failed_indices:
+                        chunk = chunks[chunk_index]
+                        chunk_temperature, chunk_top_p, chunk_top_k = _sampling_parameters(chunk["style"])
+                        chunk_request = dict(request)
+                        chunk_request["speed_factor"] = chunk["speedFactor"]
+                        repair_seeds = [
+                            (best_preview["seed"] + chunk_index * 1009 + offset) & 0x7FFFFFFF
+                            for offset in (40503, 90407, 271828)
+                        ]
+                        total_attempts += len(repair_seeds)
+                        try:
+                            candidate = _generate_best_chunk(
+                                chunk_request,
+                                chunk["text"],
+                                chunk_temperature,
+                                chunk_top_p,
+                                chunk_top_k,
+                                seeds=repair_seeds,
+                            )
+                        except Exception:
+                            continue
+                        candidate.update({
+                            "emotion": chunk["emotion"],
+                            "speedFactor": chunk["speedFactor"],
+                            "style": chunk["style"],
+                            "pauseAfterSeconds": chunk["pauseAfterSeconds"],
+                            "direction": chunk["direction"],
+                        })
+                        previous = best_preview["chunks"][chunk_index]
+                        if candidate["quality"]["passed"] or candidate["quality"]["similarity"] > previous["quality"]["similarity"]:
+                            best_preview["chunks"][chunk_index] = candidate
+                            repaired_segments.append(chunk_index + 1)
+                    if repaired_segments:
+                        seed_sets[best_index] = _assemble_seed_set(
+                            best_preview["seed"],
+                            best_preview["chunks"],
+                            text,
+                        )
 
         if not seed_sets:
             raise RuntimeError("；".join(seed_set_errors) or "模型没有返回完整的分段音频")
-        selected_set = max(seed_sets, key=lambda item: (
-            item["qualityPassed"],
-            item["passedCount"],
-            item["cadenceInRange"],
-            item["score"],
-        ))
+        selected_set = max(seed_sets, key=_seed_set_rank)
         selected_chunks = selected_set["chunks"]
         for segment_index, item in enumerate(selected_chunks):
             item["attempts"] = len(seed_sets)
@@ -1360,6 +1432,7 @@ def speech(payload: dict[str, Any]):
             "segmentCount": len(selected_chunks),
             "segmentScores": segment_scores,
             "selectedSeed": selected_set["seed"],
+            "repairedSegments": repaired_segments,
             "voiceConsistencyScore": int(np.clip(round(selected_set["consistency"] * 100), 0, 100)),
             "cadenceSecondsPerCharacter": round(selected_set["cadenceSecondsPerCharacter"], 4),
             "referenceCountUsed": 1 + len(filtered_aux_paths),
