@@ -3,6 +3,7 @@ setlocal
 cd /d "%~dp0"
 set "NODE_EXE="
 for /f "delims=" %%N in ('where node.exe 2^>nul') do if not defined NODE_EXE set "NODE_EXE=%%N"
+if not defined NODE_EXE if exist "D:\AI\node.exe" set "NODE_EXE=D:\AI\node.exe"
 if not defined NODE_EXE exit /b 1
 if not exist "%~dp0.data" mkdir "%~dp0.data"
 call :rotate "%~dp0.data\server.log"

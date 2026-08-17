@@ -31,7 +31,7 @@ const MODEL_MARKER = path.join(ROOT, 'engines', 'GPT-SoVITS', 'GPT_SoVITS', 'pre
 const ASR_MARKER = path.join(ROOT, 'engines', 'GPT-SoVITS', 'tools', 'asr', 'models', 'SenseVoiceSmall', 'model.pt');
 const VOICE_ROOT = path.join(ROOT, 'voice_assets');
 const MODEL_VERSION = process.env.GPT_MODEL_VERSION || 'v2ProPlus';
-const SERVICE_BUILD = '2026-08-11.3';
+const SERVICE_BUILD = '2026-08-14.2';
 
 // 所有 Python 子进程共用的缓存目录：统一放 D 盘，避免模型/缓存默认写进 C 盘用户目录。
 const CACHE_ROOT = process.env.AI_CACHE_ROOT || 'D:\\AI-cache';
@@ -63,6 +63,7 @@ let activeGenerationRequests = 0;
 let deepSeekKeyCache = '';
 
 const DIRECTOR_EMOTIONS = new Set(['自然', '温柔', '开心', '悲伤', '讲故事', '哄睡']);
+const MANUAL_PLAN_FIELDS = new Set(['emotion', 'speed', 'style', 'pauseAfterMs']);
 const MANUAL_EMOTION_MAP = new Map([
   ['自然', '自然'], ['温柔', '温柔'], ['开心', '开心'], ['悲伤', '悲伤'],
   ['故事', '讲故事'], ['讲故事', '讲故事'], ['哄睡', '哄睡'],
@@ -186,28 +187,50 @@ function repairReadingPlan(raw, originalText) {
   return plan;
 }
 
-function validateReadingPlan(raw, originalText) {
+function validateReadingPlan(raw, originalText, options = {}) {
+  const strict = options.strict === true;
   const original = String(originalText || '').trim();
   const segments = Array.isArray(raw?.segments) ? raw.segments : [];
-  if (!segments.length || segments.length > 64) throw new Error('DeepSeek 返回的朗读分段数量无效');
+  if (!segments.length || segments.length > 64) throw new Error('朗读分段数量无效');
   const normalized = segments.map((segment, index) => {
+    if (strict && (!segment || typeof segment !== 'object' || Array.isArray(segment))) {
+      throw new Error(`第 ${index + 1} 段格式无效`);
+    }
+    if (strict && typeof segment.text !== 'string') throw new Error(`第 ${index + 1} 段原文格式无效`);
     const text = String(segment?.text || '');
-    if (!text.trim()) throw new Error(`DeepSeek 第 ${index + 1} 段缺少原文`);
+    if (!text.trim()) throw new Error(`第 ${index + 1} 段缺少原文`);
     const units = (text.match(/[\u4e00-\u9fffA-Za-z0-9]/g) || []).length;
-    if (units > 42) throw new Error(`DeepSeek 第 ${index + 1} 段超过 42 个有效字符`);
+    if (strict && units === 0) throw new Error(`第 ${index + 1} 段没有可朗读内容`);
+    if (units > 42) throw new Error(`第 ${index + 1} 段超过 42 个有效字符`);
+    if (strict && !DIRECTOR_EMOTIONS.has(segment.emotion)) throw new Error(`第 ${index + 1} 段情绪无效`);
     const emotion = DIRECTOR_EMOTIONS.has(segment.emotion) ? segment.emotion : '自然';
+    const planNumber = (value, minimum, maximum, fallback, label) => {
+      if (strict && (typeof value !== 'number' || !Number.isFinite(value) || value < minimum || value > maximum)) {
+        throw new Error(`第 ${index + 1} 段${label}无效`);
+      }
+      return clamp(value, minimum, maximum, fallback);
+    };
+    if (strict && Object.prototype.hasOwnProperty.call(segment, 'forceBoundary') && typeof segment.forceBoundary !== 'boolean') {
+      throw new Error(`第 ${index + 1} 段边界标记无效`);
+    }
+    const manualFields = Array.isArray(segment.manualFields)
+      ? [...new Set(segment.manualFields.filter(field => typeof field === 'string' && MANUAL_PLAN_FIELDS.has(field)))]
+      : [];
     return {
       text,
       emotion,
-      speed: clamp(segment.speed, 0.92, 1.08, 1),
-      style: clamp(segment.style, 0.1, 0.72, 0.3),
-      pauseAfterMs: Math.round(clamp(segment.pauseAfterMs, 80, 650, 260)),
+      speed: planNumber(segment.speed, 0.92, 1.08, 1, '语速'),
+      style: planNumber(segment.style, 0.1, 0.72, 0.3, '表现力'),
+      pauseAfterMs: Math.round(planNumber(segment.pauseAfterMs, 80, 650, 260, '停顿')),
       direction: String(segment.direction || '').slice(0, 40),
+      forceBoundary: segment?.forceBoundary === true,
+      ...(manualFields.length ? { manualFields } : {}),
     };
   });
   const compact = value => value.replace(/\s+/g, '');
-  if (compact(normalized.map(segment => segment.text).join('')) !== compact(original)) {
-    throw new Error('DeepSeek 改写了原文，已阻止生成，请重试');
+  const reconstructed = normalized.map(segment => segment.text).join('');
+  if ((strict && reconstructed !== original) || (!strict && compact(reconstructed) !== compact(original))) {
+    throw new Error('朗读计划与原文不一致');
   }
   const contentType = String(raw?.contentType || '其他').slice(0, 12);
   const summary = String(raw?.summary || '').slice(0, 120);
@@ -216,7 +239,9 @@ function validateReadingPlan(raw, originalText) {
     return counts;
   }, {});
   const primaryEmotion = Object.entries(emotionCounts).sort((left, right) => right[1] - left[1])[0]?.[0] || '自然';
-  return { provider: 'DeepSeek', contentType, summary, primaryEmotion, segments: normalized };
+  const manuallyEdited = normalized.some(segment => segment.forceBoundary
+    || (Array.isArray(segment.manualFields) && segment.manualFields.length));
+  return { provider: 'DeepSeek', contentType, summary, primaryEmotion, manuallyEdited, segments: normalized };
 }
 
 async function analyzeReading(text) {
@@ -332,7 +357,7 @@ function readBody(req) {
     req.on('end', () => {
       if (tooLarge) return;
       const data = Buffer.concat(chunks, receivedBytes).toString('utf8');
-      try { resolve(data ? JSON.parse(data) : {}); } catch { reject(new Error('请求格式错误')); }
+      try { resolve(data ? JSON.parse(data) : {}); } catch { reject(Object.assign(new Error('请求格式错误'), { statusCode: 400 })); }
     });
     req.on('error', reject);
   });
@@ -1171,6 +1196,7 @@ async function api(req, res, pathname) {
     }
 
     const input = await readBody(req);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return json(res, 400, { error: '请求格式错误' });
     if (optimizationMatch && req.method === 'POST') {
       const result = await startOptimization(optimizationMatch[1]);
       return json(res, 202, result);
@@ -1201,8 +1227,10 @@ async function api(req, res, pathname) {
     }
 
     if (pathname === '/api/director' && req.method === 'POST') {
-      if (!String(input.text || '').trim()) return json(res, 400, { error: '缺少待分析文本' });
-      const readingPlan = await analyzeReading(String(input.text));
+      const directorText = String(input.text || '').trim();
+      if (!directorText) return json(res, 400, { error: '缺少待分析文本' });
+      if (directorText.length > 2000) return json(res, 400, { error: '待分析文本不能超过 2,000 字符' });
+      const readingPlan = await analyzeReading(directorText);
       return json(res, 200, readingPlan);
     }
 
@@ -1219,18 +1247,43 @@ async function api(req, res, pathname) {
     }
 
     if (pathname === '/api/speech' && req.method === 'POST') {
-      if (!String(input.text || '').trim() || !input.voiceId) return json(res, 400, { error: '缺少文本或音色' });
+      const speechText = String(input.text || '').trim();
+      if (!speechText || !input.voiceId) return json(res, 400, { error: '缺少文本或音色' });
+      if (speechText.length > 2000) return json(res, 400, { error: '配音文本不能超过 2,000 字符' });
+      const speechSpeed = input.speed == null ? 1 : input.speed;
+      const speechStyle = input.style == null || input.style === '' ? 0.35 : input.style;
+      if (typeof speechSpeed !== 'number' || !Number.isFinite(speechSpeed) || speechSpeed < 0.72 || speechSpeed > 1.28) {
+        return json(res, 400, { error: '全篇语速参数无效' });
+      }
+      if (typeof speechStyle !== 'number' || !Number.isFinite(speechStyle) || speechStyle < 0 || speechStyle > 1) {
+        return json(res, 400, { error: '全篇表现力参数无效' });
+      }
+      input.text = speechText;
+      input.speed = speechSpeed;
+      input.style = speechStyle;
       readVoiceMetadata(String(input.voiceId));
       const busyMessage = inferenceBusyMessage();
       if (busyMessage) return json(res, 409, { error: busyMessage });
       activeGenerationRequests += 1;
       try {
-        const readingPlan = await analyzeReading(String(input.text));
-        const manualEmotion = MANUAL_EMOTION_MAP.get(String(input.emotion || ''));
-        if (manualEmotion) {
-          readingPlan.primaryEmotion = manualEmotion;
-          readingPlan.manualEmotion = manualEmotion;
-          readingPlan.segments = readingPlan.segments.map(segment => ({ ...segment, emotion: manualEmotion }));
+        const hasClientReadingPlan = Object.prototype.hasOwnProperty.call(input, 'readingPlan');
+        let readingPlan;
+        if (hasClientReadingPlan) {
+          try {
+            // Rebuild provider and primaryEmotion. Only allow-listed manual
+            // field names survive so history can explain which labels changed.
+            readingPlan = validateReadingPlan(input.readingPlan, speechText, { strict: true });
+          } catch (error) {
+            throw Object.assign(new Error(`朗读计划无效：${error.message}`), { statusCode: 400 });
+          }
+        } else {
+          readingPlan = await analyzeReading(speechText);
+          const manualEmotion = MANUAL_EMOTION_MAP.get(String(input.emotion || ''));
+          if (manualEmotion) {
+            readingPlan.primaryEmotion = manualEmotion;
+            readingPlan.manualEmotion = manualEmotion;
+            readingPlan.segments = readingPlan.segments.map(segment => ({ ...segment, emotion: manualEmotion }));
+          }
         }
         input.readingPlan = readingPlan;
         const { response, payload } = await workerFetch('/speech', { method: 'POST', body: JSON.stringify(input) }, true);
@@ -1245,7 +1298,7 @@ async function api(req, res, pathname) {
           title: String(input.text).slice(0, 80),
           text: String(input.text),
           voiceId: input.voiceId,
-          emotion: `AI导演 · ${readingPlan.contentType}`,
+          emotion: `${readingPlan.manuallyEdited ? '自定义方案' : 'AI导演'} · ${readingPlan.contentType}`,
           readingPlanSummary: readingPlan.summary,
           readingPlan,
           date: new Date().toLocaleString('zh-CN'),

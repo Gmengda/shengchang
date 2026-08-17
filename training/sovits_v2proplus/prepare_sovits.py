@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import csv
 from dataclasses import dataclass
+import gc
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Iterable
 
 
@@ -124,6 +126,25 @@ def free_vram_mib() -> int | None:
         return int(result.stdout.strip().splitlines()[0])
     except (OSError, ValueError, subprocess.CalledProcessError, IndexError):
         return None
+
+
+def _release_gpu_memory() -> None:
+    # 不要在这里 import torch：一旦父进程创建 CUDA context，
+    # 6GB 卡上会立刻吃掉几百 MiB，反而让预检更紧。
+    gc.collect()
+
+
+def wait_for_free_vram(minimum_free_vram: int, attempts: int = 5) -> int | None:
+    """Give subprocesses a moment to release VRAM before the hard preflight."""
+    _release_gpu_memory()
+    free = free_vram_mib()
+    for _ in range(max(1, attempts)):
+        if free is not None and free >= minimum_free_vram:
+            return free
+        time.sleep(1.5)
+        _release_gpu_memory()
+        free = free_vram_mib()
+    return free
 
 
 def count_feature_files(folder: Path) -> int:
@@ -338,45 +359,49 @@ def prepare_dataset(source: Path, layout: WorkLayout = DEFAULT_LAYOUT) -> None:
     model = load_local_asr()
     rows: list[dict[str, object]] = []
     annotations: list[str] = []
-    for index, chunk in enumerate(chunks, start=1):
-        clip_path = layout.clips / f"clip_{index:03d}.wav"
-        sf.write(clip_path, chunk, sample_rate, subtype="PCM_16")
-        duration, rms_db, clipping = clip_metrics(chunk, sample_rate)
-        result = model.generate(
-            input=str(clip_path),
-            cache={},
-            language="zh",
-            use_itn=True,
-            batch_size_s=30,
-        )
-        raw = str(result[0].get("text") or "") if result else ""
-        text, content_type = clean_transcript(raw)
+    try:
+        for index, chunk in enumerate(chunks, start=1):
+            clip_path = layout.clips / f"clip_{index:03d}.wav"
+            sf.write(clip_path, chunk, sample_rate, subtype="PCM_16")
+            duration, rms_db, clipping = clip_metrics(chunk, sample_rate)
+            result = model.generate(
+                input=str(clip_path),
+                cache={},
+                language="zh",
+                use_itn=True,
+                batch_size_s=30,
+            )
+            raw = str(result[0].get("text") or "") if result else ""
+            text, content_type = clean_transcript(raw)
 
-        reasons: list[str] = []
-        if content_type in {"Music", "Noise"}:
-            reasons.append(content_type)
-        if content_units(text) < 2:
-            reasons.append("too little recognized speech")
-        if rms_db < -38.0:
-            reasons.append("too quiet")
-        if clipping > 0.01:
-            reasons.append("clipping")
-        accepted = not reasons
-        if accepted:
-            annotations.append(f"{clip_path.resolve()}|{layout.speaker}|zh|{text}")
+            reasons: list[str] = []
+            if content_type in {"Music", "Noise"}:
+                reasons.append(content_type)
+            if content_units(text) < 2:
+                reasons.append("too little recognized speech")
+            if rms_db < -38.0:
+                reasons.append("too quiet")
+            if clipping > 0.01:
+                reasons.append("clipping")
+            accepted = not reasons
+            if accepted:
+                annotations.append(f"{clip_path.resolve()}|{layout.speaker}|zh|{text}")
 
-        rows.append(
-            {
-                "file": clip_path.name,
-                "duration_seconds": round(duration, 3),
-                "rms_db": round(rms_db, 2),
-                "clipping_percent": round(clipping * 100.0, 3),
-                "content_type": content_type or "unknown",
-                "accepted": "yes" if accepted else "no",
-                "reason": "; ".join(reasons),
-                "transcript": text,
-            }
-        )
+            rows.append(
+                {
+                    "file": clip_path.name,
+                    "duration_seconds": round(duration, 3),
+                    "rms_db": round(rms_db, 2),
+                    "clipping_percent": round(clipping * 100.0, 3),
+                    "content_type": content_type or "unknown",
+                    "accepted": "yes" if accepted else "no",
+                    "reason": "; ".join(reasons),
+                    "transcript": text,
+                }
+            )
+    finally:
+        del model
+        gc.collect()
 
     if len(annotations) < 3:
         raise RuntimeError(f"ASR accepted only {len(annotations)} clips; do not train this dataset.")
@@ -436,11 +461,11 @@ def prepare_features(
 ) -> None:
     if not layout.annotation.is_file():
         raise FileNotFoundError(f"Run the dataset stage first: {layout.annotation}")
-    free = free_vram_mib()
+    free = wait_for_free_vram(minimum_free_vram)
     if free is None or free < minimum_free_vram:
         raise RuntimeError(
-            f"Only {free if free is not None else 'unknown'} MiB GPU memory is free; "
-            f"need at least {minimum_free_vram} MiB. Stop the local voice worker first."
+            f"显卡空闲显存不足（当前 {free if free is not None else '未知'} MiB，"
+            f"特征提取需要至少 {minimum_free_vram} MiB）。请关闭配音窗口或其他占显卡的程序后重试。"
         )
 
     current_list_sha = text_sha256(layout.annotation)
@@ -549,6 +574,7 @@ def train_sovits(
     minimum_free_vram: int,
     layout: WorkLayout = DEFAULT_LAYOUT,
 ) -> None:
+    free = wait_for_free_vram(minimum_free_vram)
     if not check_environment(
         require_discriminator=True,
         require_dataset=True,
@@ -556,7 +582,12 @@ def train_sovits(
         minimum_free_vram=minimum_free_vram,
         layout=layout,
     ):
-        raise RuntimeError("Training preflight failed")
+        if free is not None and free < minimum_free_vram:
+            raise RuntimeError(
+                f"显卡空闲显存不足（当前 {free} MiB，训练需要至少 {minimum_free_vram} MiB）。"
+                "请关闭其他占用显卡的程序后，再点「重新优化」。"
+            )
+        raise RuntimeError("训练环境检查未通过，请查看训练日志后重试")
     config = config.resolve()
     if not config.is_file():
         raise FileNotFoundError(config)
@@ -577,7 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--require-discriminator", action="store_true")
     check.add_argument("--require-dataset", action="store_true")
     check.add_argument("--require-free-vram", action="store_true")
-    check.add_argument("--min-free-vram", type=int, default=5_000)
+    check.add_argument("--min-free-vram", type=int, default=4_000)
     check.add_argument("--work-dir", type=Path, default=WORK_ROOT)
     check.add_argument("--speaker", default="female_archer")
     check.add_argument("--experiment-name", default="female_archer_v2pp")
@@ -589,14 +620,14 @@ def build_parser() -> argparse.ArgumentParser:
     dataset.add_argument("--experiment-name", default="female_archer_v2pp")
 
     features = subparsers.add_parser("features", help="Run official SoVITS feature preparation")
-    features.add_argument("--min-free-vram", type=int, default=4_500)
+    features.add_argument("--min-free-vram", type=int, default=3_800)
     features.add_argument("--work-dir", type=Path, default=WORK_ROOT)
     features.add_argument("--speaker", default="female_archer")
     features.add_argument("--experiment-name", default="female_archer_v2pp")
 
     train = subparsers.add_parser("train", help="Run SoVITS-only fine-tuning")
     train.add_argument("--config", type=Path, default=HERE / "train_config.json")
-    train.add_argument("--min-free-vram", type=int, default=5_000)
+    train.add_argument("--min-free-vram", type=int, default=4_000)
     train.add_argument("--work-dir", type=Path, default=WORK_ROOT)
     train.add_argument("--speaker", default="female_archer")
     train.add_argument("--experiment-name", default="female_archer_v2pp")

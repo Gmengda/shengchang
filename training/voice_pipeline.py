@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """One-command, per-voice GPT-SoVITS v2ProPlus fine-tuning pipeline.
 
-The pipeline is intentionally resumable. Mutable training artifacts are kept in
-``training/jobs/<voiceId>`` while the selected decoder is copied into the
-voice's own asset directory and recorded in ``voice.json``.
+The pipeline is resumable while a run is in progress. After a job completes,
+only ``status.json`` and the selected evaluation sample are kept under
+``training/jobs/<voiceId>``. The selected decoder is copied into the voice's
+own asset directory and recorded in ``voice.json``.
 """
 
 from __future__ import annotations
@@ -861,6 +862,78 @@ def clean_large_checkpoints(layout: WorkLayout, final_weight: Path) -> dict[str,
     return {"removedFiles": removed, "reclaimedBytes": reclaimed}
 
 
+def selected_label_from_status(status: dict[str, Any]) -> str | None:
+    stages = status.get("stages") if isinstance(status.get("stages"), dict) else {}
+    for key in ("completed", "evaluation", "finalizing"):
+        stage = stages.get(key) if isinstance(stages.get(key), dict) else {}
+        epoch = stage.get("selectedEpoch") or (stage.get("details") or {}).get("selectedEpoch")
+        if epoch:
+            return f"e{int(epoch)}"
+    details = status.get("details") if isinstance(status.get("details"), dict) else {}
+    if details.get("selectedEpoch"):
+        return f"e{int(details['selectedEpoch'])}"
+    return None
+
+
+def _remove_path(path: Path) -> tuple[int, int]:
+    removed = 0
+    reclaimed = 0
+    if path.is_file():
+        reclaimed = path.stat().st_size
+        path.unlink()
+        return 1, reclaimed
+    if not path.is_dir():
+        return 0, 0
+    for child in path.rglob("*"):
+        if child.is_file():
+            reclaimed += child.stat().st_size
+            removed += 1
+    shutil.rmtree(path, ignore_errors=True)
+    return removed, reclaimed
+
+
+def prune_completed_job(job_root: Path, selected_label: str | None = None) -> dict[str, Any]:
+    """Keep only status.json and the winning evaluation sample after success."""
+    removed = 0
+    reclaimed = 0
+    keep_eval = {f"{selected_label}.wav", f"{selected_label}.json"} if selected_label else set()
+    if not job_root.is_dir():
+        return {"removedFiles": 0, "reclaimedBytes": 0, "keptEvaluation": selected_label}
+    for child in list(job_root.iterdir()):
+        if child.name in {".pipeline.lock", "status.json"}:
+            continue
+        if child.name == "evaluation" and child.is_dir() and keep_eval:
+            for item in list(child.iterdir()):
+                if item.name in keep_eval:
+                    continue
+                file_removed, file_reclaimed = _remove_path(item)
+                removed += file_removed
+                reclaimed += file_reclaimed
+            continue
+        file_removed, file_reclaimed = _remove_path(child)
+        removed += file_removed
+        reclaimed += file_reclaimed
+    return {"removedFiles": removed, "reclaimedBytes": reclaimed, "keptEvaluation": selected_label}
+
+
+def prune_other_completed_jobs(current_voice_id: str) -> None:
+    if not JOBS_ROOT.is_dir():
+        return
+    for folder in JOBS_ROOT.iterdir():
+        if not folder.is_dir() or folder.name == current_voice_id:
+            continue
+        status_path = folder / "status.json"
+        if not status_path.is_file():
+            continue
+        try:
+            status = read_json(status_path)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        if status.get("state") != "completed":
+            continue
+        prune_completed_job(folder, selected_label_from_status(status))
+
+
 def clear_job_for_force(job_root: Path) -> None:
     for child in job_root.iterdir():
         if child.name == ".pipeline.lock":
@@ -874,6 +947,7 @@ def clear_job_for_force(job_root: Path) -> None:
 def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     voice_dir, voice_json, job_root = safe_voice_paths(args.voice_id)
     with job_lock(job_root), gpu_lock():
+        prune_other_completed_jobs(args.voice_id)
         recover_evaluation_sandbox(job_root)
         if args.force:
             clear_job_for_force(job_root)
@@ -1022,12 +1096,19 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
                 job_root=job_root,
             )
             status.update("finalizing", state="completed", message=f"Installed {final_weight.name}")
-            status.update("cleanup", message="Removing large intermediate checkpoints")
-            cleanup = clean_large_checkpoints(layout, final_weight)
+            status.update("cleanup", message="Removing intermediate training artifacts")
+            checkpoint_cleanup = clean_large_checkpoints(layout, final_weight)
+            cleanup = prune_completed_job(job_root, selected.label)
+            cleanup = {
+                **checkpoint_cleanup,
+                "removedFiles": checkpoint_cleanup["removedFiles"] + cleanup["removedFiles"],
+                "reclaimedBytes": checkpoint_cleanup["reclaimedBytes"] + cleanup["reclaimedBytes"],
+                "keptEvaluation": selected.label,
+            }
             status.update(
                 "cleanup",
                 state="completed",
-                message=f"Removed {cleanup['removedFiles']} checkpoint files",
+                message=f"只保留最终选用的 {selected.label}，已清理 {cleanup['removedFiles']} 个中间文件",
                 details=cleanup,
             )
             result = {
@@ -1059,11 +1140,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--voice-id", required=True)
     run.add_argument("--worker-url", default="http://127.0.0.1:4182")
     run.add_argument("--evaluation-text", default=DEFAULT_EVALUATION_TEXT)
-    # A 6 GB RTX 3060 Laptop typically exposes about 4.9 GB as free after the
-    # Windows display stack reserves its share. The v2ProPlus batch-size-1
-    # training path is designed for this envelope.
-    run.add_argument("--min-free-vram", type=int, default=4_500)
-    run.add_argument("--feature-min-free-vram", type=int, default=4_200)
+    # RTX 3060 Laptop 6 GB：Windows 桌面合成后常见空闲约 4.4 GB。
+    # 旧门槛 4500 MiB 会把 4413 这种完全够用的情况误判失败。
+    run.add_argument("--min-free-vram", type=int, default=4_000)
+    run.add_argument("--feature-min-free-vram", type=int, default=3_800)
     run.add_argument("--worker-startup-timeout", type=int, default=240)
     run.add_argument("--no-spawn-worker", action="store_true")
     run.add_argument("--skip-evaluation", action="store_true")

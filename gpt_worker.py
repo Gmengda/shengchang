@@ -529,7 +529,7 @@ def _sampling_parameters(style: float) -> tuple[float, float, int]:
 
 def _natural_model_speed(user_speed: float, planned_speed: float = 1.0) -> float:
     """Keep VITS latent interpolation close to its artifact-free native rate."""
-    return float(np.clip(user_speed + (planned_speed - 1.0) * 0.25, 0.94, 1.06))
+    return float(np.clip(user_speed + (planned_speed - 1.0) * 0.25, 0.80, 1.06))
 
 
 def _build_reading_chunks(
@@ -550,6 +550,7 @@ def _build_reading_chunks(
                 "style": float(np.clip(user_style, 0.08, 0.75)),
                 "pauseAfterSeconds": None,
                 "direction": "",
+                "forceBoundary": False,
             }
             for chunk in _split_stable_chunks(text)
         ]
@@ -564,11 +565,17 @@ def _build_reading_chunks(
     current_units = 0
     for segment in planned_segments:
         segment_units = max(1, _content_units(str(segment.get("text") or "")))
-        if current_group and current_units >= 24:
-            groups.append(current_group)
-            current_group = []
-            current_units = 0
-        if current_group and current_units + segment_units > 42:
+        preserve_boundary = bool(current_group) and (
+            segment.get("forceBoundary") is True
+            or current_group[-1].get("forceBoundary") is True
+            or str(current_group[-1].get("emotion") or "自然")
+            != str(segment.get("emotion") or "自然")
+        )
+        if current_group and (
+            preserve_boundary
+            or current_units >= 24
+            or current_units + segment_units > 42
+        ):
             groups.append(current_group)
             current_group = []
             current_units = 0
@@ -578,7 +585,13 @@ def _build_reading_chunks(
         trailing_units = sum(_content_units(str(item.get("text") or "")) for item in current_group)
         if groups and trailing_units < 14:
             previous_units = sum(_content_units(str(item.get("text") or "")) for item in groups[-1])
-            if previous_units + trailing_units <= 42:
+            preserves_boundary = (
+                any(item.get("forceBoundary") is True for item in groups[-1])
+                or any(item.get("forceBoundary") is True for item in current_group)
+                or str(groups[-1][-1].get("emotion") or "自然")
+                != str(current_group[0].get("emotion") or "自然")
+            )
+            if not preserves_boundary and previous_units + trailing_units <= 42:
                 groups[-1].extend(current_group)
             else:
                 groups.append(current_group)
@@ -612,6 +625,7 @@ def _build_reading_chunks(
         }.get(emotion, (0.0, 0.0))
         plan_style = float(np.clip(plan_style + emotion_style, 0.10, 0.72))
         last_segment = group[-1]
+        force_boundary = any(item.get("forceBoundary") is True for item in group)
         direction = "；".join(
             str(item.get("direction") or "") for item in group if item.get("direction")
         )[:40]
@@ -622,7 +636,7 @@ def _build_reading_chunks(
             continue
         speed_factor = float(np.clip(
             _natural_model_speed(user_speed, plan_speed) + emotion_speed_offset,
-            0.94,
+            0.80,
             1.06,
         ))
         adjusted_style = float(np.clip(plan_style + (user_style - 0.35) * 0.15, 0.12, 0.65))
@@ -635,6 +649,7 @@ def _build_reading_chunks(
                 "style": adjusted_style,
                 "pauseAfterSeconds": pause_seconds if index == len(parts) - 1 else None,
                 "direction": direction,
+                "forceBoundary": force_boundary,
             })
     return result
 
@@ -1278,6 +1293,7 @@ def speech(payload: dict[str, Any]):
                             "style": chunk["style"],
                             "pauseAfterSeconds": chunk["pauseAfterSeconds"],
                             "direction": chunk["direction"],
+                            "forceBoundary": chunk["forceBoundary"],
                         })
                         current_chunks.append(generated)
                 except Exception as seed_exc:
@@ -1341,6 +1357,7 @@ def speech(payload: dict[str, Any]):
                             "style": chunk["style"],
                             "pauseAfterSeconds": chunk["pauseAfterSeconds"],
                             "direction": chunk["direction"],
+                            "forceBoundary": chunk["forceBoundary"],
                         })
                         previous = best_preview["chunks"][chunk_index]
                         if candidate["quality"]["passed"] or candidate["quality"]["similarity"] > previous["quality"]["similarity"]:
@@ -1397,12 +1414,6 @@ def speech(payload: dict[str, Any]):
             )
         if selected_set["cadenceSecondsPerCharacter"] > 0.38:
             failed_reasons.append("整体节奏过慢")
-        if not quality_passed:
-            detail = "；".join(failed_reasons) or "候选音频未通过稳定性检查"
-            return JSONResponse(
-                {"error": f"{detail}。已自动尝试 {len(seed_sets)} 组候选，本次不交付低质量音频，请再次生成。"},
-                status_code=422,
-            )
         buffer = io.BytesIO()
         sf.write(buffer, audio, sample_rate, format="WAV", subtype="PCM_16")
         return {
@@ -1422,7 +1433,7 @@ def speech(payload: dict[str, Any]):
             "similarityScore": int(np.clip(round(weighted_similarity * 100), 0, 100)),
             "minimumSimilarityScore": minimum_similarity_score,
             "qualityPassed": quality_passed,
-            "qualityWarning": None if quality_passed else "；".join(failed_reasons) + "，已返回整套候选中最稳定的一版",
+            "qualityWarning": None if quality_passed else ("；".join(failed_reasons) or "声纹未达高相似标准") + "。已返回最接近的一版，可继续使用；想更像请在声音库跑一键高相似优化",
             "attempts": attempts,
             "candidateSimilarities": [
                 seed_set["chunks"][index]["quality"]["similarityScore"]
@@ -1465,6 +1476,7 @@ def speech(payload: dict[str, Any]):
                     "style": round(item["style"], 3),
                     "pauseAfterMs": int(round((item.get("pauseAfterSeconds") or 0) * 1000)),
                     "direction": item.get("direction") or "",
+                    "forceBoundary": item.get("forceBoundary") is True,
                 }
                 for index, item in enumerate(selected_chunks)
             ],

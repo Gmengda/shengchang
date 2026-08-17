@@ -9,6 +9,13 @@ const state = {
   provider: null,
   optimizationStates: new Map(),
   generationStage: null,
+  readingPlan: null,
+  aiReadingPlan: null,
+  readingPlanText: '',
+  readingPlanStale: false,
+  analysisInFlight: false,
+  generationInFlight: false,
+  deepSeekTextConsent: false,
 };
 
 const optimizationPollers = new Map();
@@ -32,6 +39,79 @@ async function request(url, options = {}) {
   try { payload = await response.json(); } catch { payload = {}; }
   if (!response.ok) throw new Error(payload.error || `请求失败（${response.status}）`);
   return payload;
+}
+
+const DIRECTOR_EMOTIONS = ['自然', '温柔', '开心', '悲伤', '讲故事', '哄睡'];
+const MANUAL_FIELD_LABELS = { emotion: '情绪', speed: '语速', style: '表现力', pauseAfterMs: '停顿' };
+const compactText = value => String(value || '').replace(/\s+/g, '');
+const cloneReadingPlan = plan => plan ? JSON.parse(JSON.stringify(plan)) : null;
+
+function exactReadingPlan(plan, originalText) {
+  const normalized = cloneReadingPlan(plan);
+  const source = String(originalText || '');
+  if (!normalized || !Array.isArray(normalized.segments) || !normalized.segments.length) {
+    throw new Error('DeepSeek 没有返回可用的朗读分段');
+  }
+  if (compactText(normalized.segments.map(segment => segment.text || '').join('')) !== compactText(source)) {
+    throw new Error('DeepSeek 分段与当前原文不一致，请重新分析');
+  }
+  let cursor = 0;
+  normalized.segments = normalized.segments.map((segment, index) => {
+    const targetLength = compactText(segment.text).length;
+    const start = cursor;
+    let matched = 0;
+    while (cursor < source.length && matched < targetLength) {
+      const character = source[cursor];
+      cursor += 1;
+      if (!/\s/.test(character)) matched += 1;
+    }
+    if (matched !== targetLength) throw new Error(`第 ${index + 1} 段无法与原文对齐`);
+    return { ...segment, text: source.slice(start, cursor) };
+  });
+  normalized.segments[normalized.segments.length - 1].text += source.slice(cursor);
+  if (normalized.segments.map(segment => segment.text).join('') !== source) {
+    throw new Error('朗读方案未能保留完整原文，请重新分析');
+  }
+  return normalized;
+}
+
+function segmentManualFields(segment) {
+  return Array.isArray(segment?.manualFields)
+    ? segment.manualFields.filter(field => Object.hasOwn(MANUAL_FIELD_LABELS, field))
+    : [];
+}
+
+function manualSegmentCount(plan) {
+  return Array.isArray(plan?.segments) ? plan.segments.filter(segment => segmentManualFields(segment).length).length : 0;
+}
+
+function readingPlanIsCurrent(text = $('scriptText').value.trim()) {
+  return Boolean(state.readingPlan && !state.readingPlanStale && state.readingPlanText === text
+    && state.readingPlan.segments.map(segment => segment.text || '').join('') === text);
+}
+
+function updateAnalysisHint() {
+  const hasPlan = Boolean(state.readingPlan);
+  const current = readingPlanIsCurrent();
+  if (state.analysisInFlight) {
+    $('analysisHint').textContent = '正在保留原文并拆分语义段，请稍候。';
+    $('analyzeBtn').innerHTML = '<span>◌</span>正在分析…';
+  } else if (hasPlan && !current) {
+    $('analysisHint').textContent = '原文已经变化，旧方案已失效；重新分析后才能生成。';
+    $('analyzeBtn').innerHTML = '<span>↻</span>重新分析';
+  } else if (current) {
+    const count = manualSegmentCount(state.readingPlan);
+    $('analysisHint').textContent = count ? `方案有效，已手动标注 ${count} 段；还可继续调整。` : '方案有效，可逐段调整情绪、语速、表现力和停顿。';
+    $('analyzeBtn').innerHTML = '<span>↻</span>重新分析';
+  } else {
+    $('analysisHint').textContent = 'DeepSeek 会保留原文，生成可编辑的朗读分段。';
+    $('analyzeBtn').innerHTML = '<span>✦</span>DeepSeek 分析稿件';
+  }
+  $('analyzeBtn').disabled = state.analysisInFlight || state.generationInFlight;
+  $('speakBtn').disabled = state.analysisInFlight || state.generationInFlight;
+  document.querySelectorAll('#readingPlanSegments [data-plan-field]').forEach(control => {
+    control.disabled = state.analysisInFlight || state.generationInFlight || state.readingPlanStale;
+  });
 }
 
 function formatDuration(seconds) {
@@ -93,9 +173,17 @@ function normalizeOptimization(payload = {}) {
   };
 }
 
+function friendlyOptimizationError(raw) {
+  const text = String(raw || '').replace(/^RuntimeError:\s*/, '');
+  if (/preflight failed|Free GPU memory|空闲显存不足|GPU memory is free/i.test(text)) {
+    return '显卡空闲显存差一点就够了。请关掉其他占显卡的程序，再点「重新优化」。';
+  }
+  return text;
+}
+
 function optimizationMarkup(job) {
   if (!job) return '';
-  const statusText = job.failed ? escapeHtml(job.error || '优化未完成，请重试')
+  const statusText = job.failed ? escapeHtml(friendlyOptimizationError(job.error) || '优化未完成，请重试')
     : (job.completed ? '专属高相似模型已就绪' : (job.etaText ? `预计剩余 ${escapeHtml(job.etaText)}` : '正在估算剩余时间'));
   return `<div class="optimize-meta"><span>${escapeHtml(job.stage)}</span><strong>${job.progress}%</strong></div><div class="optimize-track"><i style="width:${job.progress}%"></i></div><span class="optimize-detail${job.failed ? ' error' : ''}">${statusText}</span>`;
 }
@@ -316,7 +404,7 @@ async function pollOptimization(voiceId) {
     }
     if (job.failed) {
       clearOptimizationPoll(voiceId);
-      toast(job.error || '高相似优化失败');
+      toast(friendlyOptimizationError(job.error) || '高相似优化失败');
       return;
     }
     scheduleOptimizationPoll(voiceId);
@@ -354,7 +442,7 @@ async function optimizeVoice(voiceId) {
       await loadData();
       return toast('高相似优化完成，已自动启用最佳模型');
     }
-    if (job.failed) return toast(job.error || '高相似优化失败');
+    if (job.failed) return toast(friendlyOptimizationError(job.error) || '高相似优化失败');
     toast('高相似优化已开始');
     scheduleOptimizationPoll(voiceId, 1000);
   } catch (error) {
@@ -369,24 +457,214 @@ function hideReadingPlan() {
   $('readingPlan').classList.add('hidden');
 }
 
-function renderReadingPlan(plan, executedSegmentCount, executionSegments = null) {
+function manualFieldsByRenderedSegment(renderedSegments, manualPlan) {
+  if (!Array.isArray(manualPlan?.segments)) return renderedSegments.map(segmentManualFields);
+  const manualRanges = [];
+  let manualCursor = 0;
+  manualPlan.segments.forEach(segment => {
+    const start = manualCursor;
+    manualCursor += compactText(segment.text).length;
+    manualRanges.push({ start, end: manualCursor, fields: segmentManualFields(segment) });
+  });
+  const renderedText = compactText(renderedSegments.map(segment => segment.text || '').join(''));
+  const manualText = compactText(manualPlan.segments.map(segment => segment.text || '').join(''));
+  if (renderedText !== manualText) return renderedSegments.map(segmentManualFields);
+  let renderedCursor = 0;
+  return renderedSegments.map(segment => {
+    const start = renderedCursor;
+    renderedCursor += compactText(segment.text).length;
+    return [...new Set(manualRanges.flatMap(range => (
+      range.start < renderedCursor && range.end > start ? range.fields : []
+    )))];
+  });
+}
+
+function manualTagMarkup(fields) {
+  if (!fields.length) return '<span class="segment-tag ai-tag">AI 标签</span>';
+  const labels = fields.map(field => MANUAL_FIELD_LABELS[field]).join(' / ');
+  return `<span class="segment-tag manual-tag">手动${escapeHtml(labels)}</span>`;
+}
+
+function emotionOptions(selectedEmotion) {
+  return DIRECTOR_EMOTIONS.map(emotion => `<option value="${emotion}"${emotion === selectedEmotion ? ' selected' : ''}>${emotion}</option>`).join('');
+}
+
+function editableSegmentMarkup(segment, index, stale) {
+  const speed = Math.max(92, Math.min(108, Math.round((Number(segment.speed) || 1) * 100)));
+  const style = Math.max(10, Math.min(72, Math.round((Number(segment.style) || 0.3) * 100)));
+  const pause = Math.max(80, Math.min(650, Math.round(Number(segment.pauseAfterMs) || 260)));
+  const manualFields = segmentManualFields(segment);
+  const disabled = stale ? ' disabled' : '';
+  const direction = segment.direction ? `<span class="segment-direction">${escapeHtml(segment.direction)}</span>` : '';
+  return `<article class="plan-segment editable-segment${manualFields.length ? ' manual' : ''}" data-segment-index="${index}">
+    <b>${String(index + 1).padStart(2, '0')}</b>
+    <div class="plan-segment-body">
+      <div class="segment-copy"><p>${escapeHtml(segment.text || '')}</p><div class="segment-label-row">${manualTagMarkup(manualFields)}${direction}</div></div>
+      <div class="segment-fields">
+        <label class="segment-field emotion-field"><span>情绪</span><select data-plan-field="emotion"${disabled}>${emotionOptions(segment.emotion || '自然')}</select></label>
+        <label class="segment-field"><span>语速 <output data-plan-output="speed">${speed}%</output></span><input type="range" min="92" max="108" step="1" value="${speed}" data-plan-field="speed"${disabled}></label>
+        <label class="segment-field"><span>表现力 <output data-plan-output="style">${style}</output></span><input type="range" min="10" max="72" step="1" value="${style}" data-plan-field="style"${disabled}></label>
+        <label class="segment-field pause-field"><span>段后停顿</span><span class="pause-input"><input type="number" min="80" max="650" step="10" value="${pause}" data-plan-field="pauseAfterMs"${disabled}><i>ms</i></span></label>
+      </div>
+    </div>
+  </article>`;
+}
+
+function readonlySegmentMarkup(segment, index, manualFields = []) {
+  const speed = Math.round((Number(segment.speed ?? segment.speedFactor) || 1) * 100);
+  const pauseRaw = segment.pauseAfterMs ?? segment.pauseMs ?? (segment.pauseAfterSeconds != null ? Number(segment.pauseAfterSeconds) * 1000 : segment.pause);
+  const pause = Math.max(0, Math.round(Number(pauseRaw) || 0));
+  const direction = segment.direction ? ` · ${escapeHtml(segment.direction)}` : '';
+  return `<article class="plan-segment readonly-segment${manualFields.length ? ' manual' : ''}"><b>${String(index + 1).padStart(2, '0')}</b><div><div class="segment-label-row">${manualTagMarkup(manualFields)}</div><p>${escapeHtml(segment.text || '')}</p><span class="segment-readout">${escapeHtml(segment.emotion || segment.tone || '自然')} · 速度 ${speed}% · 停顿 ${pause} ms${direction}</span></div></article>`;
+}
+
+function renderReadingPlan(plan, executedSegmentCount, executionSegments = null, options = {}) {
   if (!plan || !Array.isArray(plan.segments) || !plan.segments.length) return hideReadingPlan();
+  const editable = options.editable === true;
+  const stale = editable && options.stale === true;
   const contentType = String(plan.contentType || plan.type || '智能判断');
-  const renderedSegments = Array.isArray(executionSegments) && executionSegments.length ? executionSegments : plan.segments;
+  const renderedSegments = !editable && Array.isArray(executionSegments) && executionSegments.length ? executionSegments : plan.segments;
   const executionCount = Number(executedSegmentCount ?? plan.executedSegmentCount ?? plan.executionSegmentCount) || renderedSegments.length;
+  const manualPlan = options.manualPlan || plan;
+  const manualCount = manualSegmentCount(manualPlan);
+  const renderedManualFields = editable ? [] : manualFieldsByRenderedSegment(renderedSegments, manualPlan);
   $('readingPlanType').textContent = contentType;
   $('readingPlanTitle').textContent = `${contentType}朗读方案`;
   $('readingPlanSummary').textContent = plan.summary || plan.directorSummary || '';
   $('readingPlanSummary').classList.toggle('hidden', !(plan.summary || plan.directorSummary));
-  $('readingPlanMeta').textContent = `导演分段 ${plan.segments.length} · 最终执行 ${executionCount} 段`;
-  $('readingPlanSegments').innerHTML = renderedSegments.map((segment, index) => {
-    const speed = Math.round((Number(segment.speed ?? segment.speedFactor) || 1) * 100);
-    const pauseRaw = segment.pauseAfterMs ?? segment.pauseMs ?? (segment.pauseAfterSeconds != null ? Number(segment.pauseAfterSeconds) * 1000 : segment.pause);
-    const pause = Math.max(0, Math.round(Number(pauseRaw) || 0));
-    const direction = segment.direction ? ` · ${escapeHtml(segment.direction)}` : '';
-    return `<article class="plan-segment"><b>${String(index + 1).padStart(2, '0')}</b><div><p>${escapeHtml(segment.text || '')}</p><span>${escapeHtml(segment.emotion || segment.tone || '自然')} · 速度 ${speed}% · 停顿 ${pause} ms${direction}</span></div></article>`;
-  }).join('');
+  $('readingPlanMeta').textContent = editable
+    ? `导演分段 ${plan.segments.length} · ${stale ? '原文已变化，所有编辑暂时锁定' : (options.generated ? `本次最终执行 ${executionCount} 段，可继续调整后再次生成` : '逐段参数将在生成时生效')}${manualCount ? ` · 手动标注 ${manualCount} 段` : ''}`
+    : `导演分段 ${plan.segments.length} · 最终执行 ${executionCount} 段${manualCount ? ` · 含手动标签 ${manualCount} 段` : ''}`;
+  $('readingPlanStatus').textContent = stale ? '需要重新分析' : (manualCount ? `手动标注 ${manualCount} 段` : (editable ? '可编辑' : '只读方案'));
+  $('readingPlanStatus').className = `plan-status${stale ? ' stale' : (manualCount ? ' manual' : '')}`;
+  $('readingPlan').classList.toggle('editable', editable);
+  $('readingPlan').classList.toggle('stale', stale);
+  $('readingPlanSegments').innerHTML = renderedSegments.map((segment, index) => editable
+    ? editableSegmentMarkup(segment, index, stale)
+    : readonlySegmentMarkup(segment, index, renderedManualFields[index])).join('');
   $('readingPlan').classList.remove('hidden');
+}
+
+function markPlanFieldManual(index, field, rawValue, input, eventType = 'change') {
+  if (!readingPlanIsCurrent() || !state.readingPlan?.segments[index]) return;
+  const segment = state.readingPlan.segments[index];
+  if (field === 'pauseAfterMs' && String(rawValue).trim() === '') {
+    if (eventType === 'change') input.value = String(segment.pauseAfterMs);
+    return;
+  }
+  let value = rawValue;
+  if (field === 'speed') value = Math.max(92, Math.min(108, Number(rawValue))) / 100;
+  else if (field === 'style') value = Math.max(10, Math.min(72, Number(rawValue))) / 100;
+  else if (field === 'pauseAfterMs') value = Math.round(Math.max(80, Math.min(650, Number(rawValue))));
+  else if (field === 'emotion' && !DIRECTOR_EMOTIONS.includes(String(rawValue))) return;
+  if (typeof value === 'number' && !Number.isFinite(value)) return;
+  segment[field] = value;
+  if (field === 'pauseAfterMs') input.value = String(value);
+  segment.forceBoundary = true;
+  segment.manualFields = [...new Set([...segmentManualFields(segment), field])];
+  state.readingPlan.manuallyEdited = true;
+  const card = input.closest('.editable-segment');
+  card?.classList.add('manual');
+  const tag = card?.querySelector('.segment-tag');
+  if (tag) {
+    tag.outerHTML = manualTagMarkup(segment.manualFields);
+  }
+  const output = card?.querySelector(`[data-plan-output="${field}"]`);
+  if (output) output.textContent = field === 'speed' ? `${Math.round(value * 100)}%` : Math.round(value * 100);
+  const manualCount = manualSegmentCount(state.readingPlan);
+  $('readingPlanMeta').textContent = `导演分段 ${state.readingPlan.segments.length} · 逐段参数将在生成时生效 · 手动标注 ${manualCount} 段`;
+  $('readingPlanStatus').textContent = `手动标注 ${manualCount} 段`;
+  $('readingPlanStatus').className = 'plan-status manual';
+  updateAnalysisHint();
+}
+
+function applyEmotionToPlan(plan, emotion) {
+  if (!plan || !DIRECTOR_EMOTIONS.includes(emotion)) return plan;
+  plan.segments.forEach(segment => {
+    segment.emotion = emotion;
+    segment.manualFields = [...new Set([...segmentManualFields(segment), 'emotion'])];
+  });
+  plan.primaryEmotion = emotion;
+  plan.manualEmotion = emotion;
+  plan.manuallyEdited = true;
+  return plan;
+}
+
+function applyGlobalEmotion(value) {
+  if (value === 'AI判断') {
+    if (!state.aiReadingPlan) return;
+    const sameSegments = Array.isArray(state.readingPlan?.segments)
+      && state.readingPlan.segments.length === state.aiReadingPlan.segments.length
+      && state.readingPlan.segments.every((segment, index) => segment.text === state.aiReadingPlan.segments[index].text);
+    if (!sameSegments) {
+      state.readingPlan = cloneReadingPlan(state.aiReadingPlan);
+    } else {
+      state.readingPlan.segments.forEach((segment, index) => {
+        segment.emotion = state.aiReadingPlan.segments[index].emotion;
+        const remainingFields = segmentManualFields(segment).filter(field => field !== 'emotion');
+        if (remainingFields.length) segment.manualFields = remainingFields;
+        else delete segment.manualFields;
+        segment.forceBoundary = remainingFields.length > 0;
+      });
+      state.readingPlan.primaryEmotion = state.aiReadingPlan.primaryEmotion;
+      delete state.readingPlan.manualEmotion;
+      state.readingPlan.manuallyEdited = manualSegmentCount(state.readingPlan) > 0;
+    }
+    state.readingPlanStale = state.readingPlanText !== $('scriptText').value.trim();
+  } else if (state.readingPlan) {
+    if (state.readingPlanStale) return toast('原文已经变化，请先重新分析再设置全篇情绪');
+    applyEmotionToPlan(state.readingPlan, value);
+  } else {
+    return;
+  }
+  renderReadingPlan(state.readingPlan, null, null, { editable: true, stale: state.readingPlanStale });
+  updateAnalysisHint();
+}
+
+async function analyzeReadingPlan() {
+  if (state.analysisInFlight || state.generationInFlight) return;
+  const textSnapshot = $('scriptText').value.trim();
+  if (!textSnapshot) {
+    $('scriptText').focus();
+    return toast('请先输入稿子，再让 DeepSeek 分段');
+  }
+  if (!state.deepSeekTextConsent) {
+    const approved = window.confirm('为分析分段，本篇稿件会发送给你已配置的 DeepSeek 服务。是否继续？');
+    if (!approved) return;
+    state.deepSeekTextConsent = true;
+  }
+  state.analysisInFlight = true;
+  updateAnalysisHint();
+  setGenerationStage('director');
+  try {
+    const result = await request('/api/director', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: textSnapshot }),
+    });
+    const plan = exactReadingPlan(result, textSnapshot);
+    state.aiReadingPlan = cloneReadingPlan(plan);
+    state.readingPlan = plan;
+    state.readingPlanText = textSnapshot;
+    const globalEmotion = document.querySelector('#emotionControl .selected')?.dataset.value || 'AI判断';
+    if (globalEmotion !== 'AI判断') applyEmotionToPlan(state.readingPlan, globalEmotion);
+    state.readingPlanStale = $('scriptText').value.trim() !== textSnapshot;
+    renderReadingPlan(state.readingPlan, null, null, { editable: true, stale: state.readingPlanStale });
+    setGenerationStage('analyzed');
+    if (state.readingPlanStale) {
+      $('directorStepStatus').textContent = '分析完成，但原文已在分析期间变化';
+      toast('分析期间原文发生变化，这份方案未启用，请重新分析');
+    } else {
+      toast(`已拆成 ${state.readingPlan.segments.length} 段，现在可以逐段调整标签`);
+    }
+  } catch (error) {
+    state.readingPlanStale = Boolean(state.readingPlan && state.readingPlanText !== $('scriptText').value.trim());
+    setGenerationStage('error', error.message, 'director');
+    toast(error.message);
+  } finally {
+    state.analysisInFlight = false;
+    updateAnalysisHint();
+  }
 }
 
 function setGenerationStage(stage, error = '', failedStage = state.generationStage) {
@@ -401,6 +679,11 @@ function setGenerationStage(stage, error = '', failedStage = state.generationSta
     local.classList.add('pending');
     $('directorStepStatus').textContent = '正在判断内容与朗读方式';
     $('localStepStatus').textContent = '等待导演方案';
+  } else if (stage === 'analyzed') {
+    director.classList.add('complete');
+    local.classList.add('pending');
+    $('directorStepStatus').textContent = '方案可编辑，手动标签会优先生效';
+    $('localStepStatus').textContent = '等待使用当前方案生成';
   } else if (stage === 'local') {
     director.classList.add('complete');
     local.classList.add('active');
@@ -432,7 +715,7 @@ function qualitySummary(item) {
   const segmentCount = item.segmentCount ?? (Array.isArray(item.segmentScores) && item.segmentScores.length ? item.segmentScores.length : 1);
   const minimumScore = item.minimumSimilarityScore ?? item.similarityScore;
   const consistency = item.voiceConsistencyScore == null ? '' : `、段间一致 ${item.voiceConsistencyScore}%`;
-  const gate = item.qualityPassed === false ? '、未通过质量门槛' : '';
+  const gate = item.qualityPassed === false ? '、声纹未达高相似（可一键优化）' : '';
   return ` · 语义段 ${segmentCount}、平均声纹 ${item.similarityScore}%、最低 ${minimumScore}%${consistency}${gate}、筛选 ${item.attempts || 1} 次`;
 }
 
@@ -448,12 +731,18 @@ function renderHistory() {
   }).join('');
   container.querySelectorAll('[data-play-index]').forEach(button => button.onclick = () => {
     const item = state.history[Number(button.dataset.playIndex)];
+    state.readingPlan = null;
+    state.aiReadingPlan = null;
+    state.readingPlanText = '';
+    state.readingPlanStale = false;
     $('audioPlayer').src = historyAudio(item);
     $('resultLabel').textContent = `历史记录 · ${item.emotion || '自然'}`;
     $('result').classList.remove('hidden');
     renderReadingPlan(item.readingPlan, item.segmentCount, item.segments);
     if (item.readingPlan) setGenerationStage('complete');
     else $('generationFlow').classList.add('hidden');
+    updateAnalysisHint();
+    $('analysisHint').textContent = '正在查看历史方案；若要生成新版本，请先分析当前稿件。';
     $('audioPlayer').play().catch(() => {});
     showView('studio');
   });
@@ -533,20 +822,27 @@ async function createVoice() {
 }
 
 async function generateSpeech() {
+  if (state.analysisInFlight || state.generationInFlight) return;
   const text = $('scriptText').value.trim();
   if (!text) return toast('请先输入稿子');
+  if (!readingPlanIsCurrent(text)) {
+    $('analyzeBtn').focus();
+    return toast(state.readingPlan ? '原文或朗读方案已经失效，请先重新分析' : '请先用 DeepSeek 分析稿件，再逐段确认朗读标签');
+  }
   if (!state.currentVoice) return toast('请先创建或选择一个声音');
   const voiceName = state.currentVoice.name;
+  const submittedPlan = cloneReadingPlan(state.readingPlan);
+  const submittedManualCount = manualSegmentCount(submittedPlan);
   const button = $('speakBtn');
-  button.disabled = true;
-  button.innerHTML = '◌ DeepSeek 正在分析稿件…';
-  hideReadingPlan();
-  setGenerationStage('director');
+  $('audioPlayer').pause();
+  $('result').classList.add('hidden');
+  $('downloadBtn').disabled = true;
+  state.lastDownload = null;
+  state.generationInFlight = true;
+  updateAnalysisHint();
+  button.innerHTML = '◌ 本地生成与声纹筛选中…';
+  setGenerationStage('local');
   clearTimeout(generationStageTimer);
-  generationStageTimer = setTimeout(() => {
-    setGenerationStage('local');
-    button.innerHTML = '◌ 本地生成与声纹筛选中…';
-  }, 4500);
   try {
     const emotion = document.querySelector('#emotionControl .selected').dataset.value;
     const result = await request('/api/speech', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
@@ -555,6 +851,7 @@ async function generateSpeech() {
       emotion,
       style: Number($('styleSlider').value) / 100,
       speed: Number($('speedSlider').value) / 100,
+      readingPlan: submittedPlan,
     }) });
     if (state.generatedUrl) URL.revokeObjectURL(state.generatedUrl);
     const blob = await (await fetch(`data:${result.contentType};base64,${result.audio}`)).blob();
@@ -563,23 +860,40 @@ async function generateSpeech() {
     $('audioPlayer').src = state.generatedUrl;
     $('result').classList.remove('hidden');
     const qualityLabel = qualitySummary(result);
-    const directorLabel = result.readingPlan?.contentType ? `AI导演 · ${result.readingPlan.contentType}` : emotion;
-    $('resultLabel').textContent = `已生成 · GPT-SoVITS ${result.model || ''} · ${directorLabel}${qualityLabel}`;
-    renderReadingPlan(result.readingPlan, result.segmentCount, result.segments);
+    const returnedPlan = result.readingPlan || submittedPlan;
+    try {
+      state.readingPlan = exactReadingPlan(returnedPlan, text);
+    } catch {
+      state.readingPlan = submittedPlan;
+    }
+    state.readingPlanText = text;
+    state.readingPlanStale = $('scriptText').value.trim() !== text;
+    const directorLabel = returnedPlan?.contentType ? `AI导演 · ${returnedPlan.contentType}` : emotion;
+    const manualLabel = submittedManualCount ? ` · 手动标签 ${submittedManualCount} 段` : '';
+    $('resultLabel').textContent = `已生成 · GPT-SoVITS ${result.model || ''} · ${directorLabel}${manualLabel}${qualityLabel}`;
+    renderReadingPlan(state.readingPlan, result.segmentCount, null, {
+      editable: true,
+      stale: state.readingPlanStale,
+      generated: true,
+    });
     clearTimeout(generationStageTimer);
     setGenerationStage('complete');
     $('downloadBtn').disabled = false;
     const downloadUrl = result.downloadUrl;
     $('downloadBtn').onclick = () => { const anchor = document.createElement('a'); anchor.href = downloadUrl; anchor.download = `${voiceName}-${Date.now()}.wav`; anchor.click(); };
     await loadData();
-    toast(result.qualityWarning || 'AI 导演配音已生成，并已通过声纹质量筛选');
+    toast(result.qualityWarning || (result.qualityPassed === false ? '配音已生成。声纹未达高相似，可继续使用或去声音库一键优化' : 'AI 导演配音已生成，并已通过声纹质量筛选'));
   } catch (error) {
     clearTimeout(generationStageTimer);
     const failedStage = state.generationStage;
     setGenerationStage('error', error.message, failedStage);
     toast(error.message);
   }
-  finally { button.disabled = false; button.innerHTML = '<span>▶</span>AI 导演生成配音'; }
+  finally {
+    state.generationInFlight = false;
+    updateAnalysisHint();
+    button.innerHTML = '<span>▶</span>使用当前方案生成配音';
+  }
 }
 
 const design = { jobId: null, timer: null };
@@ -699,14 +1013,41 @@ $('removeFile').onclick = () => {
   $('dropzone').classList.remove('hidden');
   $('filePreview').classList.add('hidden');
 };
-$('scriptText').oninput = event => { $('charCount').textContent = `${event.target.value.length.toLocaleString()} / 2,000`; };
+$('scriptText').oninput = event => {
+  $('charCount').textContent = `${event.target.value.length.toLocaleString()} / 2,000`;
+  const currentText = event.target.value.trim();
+  if (state.readingPlan) {
+    state.readingPlanStale = state.readingPlanText !== currentText
+      || state.readingPlan.segments.map(segment => segment.text || '').join('') !== currentText;
+    renderReadingPlan(state.readingPlan, null, null, { editable: true, stale: state.readingPlanStale });
+    if (state.readingPlanStale) {
+      setGenerationStage('analyzed');
+      $('directorStepStatus').textContent = '原文已变化，需要重新分析';
+    } else {
+      setGenerationStage('analyzed');
+    }
+  } else {
+    hideReadingPlan();
+  }
+  updateAnalysisHint();
+};
 document.querySelectorAll('#emotionControl button').forEach(button => button.onclick = () => {
+  if (state.analysisInFlight || state.generationInFlight) return;
   document.querySelectorAll('#emotionControl button').forEach(item => item.classList.remove('selected'));
   button.classList.add('selected');
+  applyGlobalEmotion(button.dataset.value);
 });
+$('readingPlanSegments').oninput = $('readingPlanSegments').onchange = event => {
+  const input = event.target.closest('[data-plan-field]');
+  if (!input || input.disabled) return;
+  const card = input.closest('[data-segment-index]');
+  if (!card) return;
+  markPlanFieldManual(Number(card.dataset.segmentIndex), input.dataset.planField, input.value, input, event.type);
+};
 $('styleSlider').oninput = event => { $('styleValue').textContent = event.target.value; };
 $('speedSlider').oninput = event => { $('speedValue').textContent = event.target.value; };
 $('cloneBtn').onclick = createVoice;
+$('analyzeBtn').onclick = analyzeReadingPlan;
 $('speakBtn').onclick = generateSpeech;
 $('currentOptimizeBtn').onclick = () => {
   if (state.currentVoice) optimizeVoice(state.currentVoice.voiceId);
@@ -722,4 +1063,5 @@ $('newVoiceBtn').onclick = () => { showView('studio'); $('removeFile').click(); 
 
 checkStatus();
 loadData();
+updateAnalysisHint();
 setInterval(checkStatus, 5000);

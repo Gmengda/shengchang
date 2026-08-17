@@ -42,15 +42,19 @@
           <div class="voice-card empty" id="voiceCard"><div class="voice-orb">◉</div><div class="voice-card-copy"><strong id="voiceTitle">还没有声音</strong><span id="voiceSubtitle">完成左侧上传后，声音会出现在这里</span></div><div class="current-voice-actions"><button class="optimize-button compact hidden" id="currentOptimizeBtn">一键高相似优化</button><span class="voice-badge" id="voiceBadge">等待创建</span></div><div class="optimization-current hidden" id="currentOptimizeStatus"></div></div>
           <div class="script-heading"><div><span class="panel-kicker">SCRIPT</span><h2>让他这样说</h2></div><span class="char-count" id="charCount">0 / 2,000</span></div>
           <textarea class="script-box" id="scriptText" maxlength="2000" placeholder="把稿子粘贴到这里……&#10;&#10;例如：今天是你的生日，爸爸妈妈希望你永远开心。"></textarea>
-          <div class="controls"><div class="control-block"><label>情绪</label><div class="segmented" id="emotionControl"><button class="selected ai-choice" data-value="AI判断">AI判断</button><button data-value="自然">自然</button><button data-value="温柔">温柔</button><button data-value="开心">开心</button><button data-value="悲伤">悲伤</button><button data-value="讲故事">故事</button><button data-value="哄睡">哄睡</button></div></div><div class="control-block slider-block"><label>表现力 <output id="styleValue">40</output></label><input id="styleSlider" type="range" min="0" max="100" value="40"></div><div class="control-block slider-block"><label>语速 <output id="speedValue">100</output></label><input id="speedSlider" type="range" min="94" max="106" value="100"></div></div>
-          <div class="output-actions"><button class="primary" id="speakBtn"><span>▶</span>AI 导演生成配音</button><button class="secondary" id="downloadBtn" disabled>↓ 下载音频</button></div>
+          <div class="director-toolbar">
+            <div><strong>先拆分，再逐段调情绪</strong><span id="analysisHint">DeepSeek 会保留原文，生成可编辑的朗读分段。</span></div>
+            <button class="secondary director-analyze" id="analyzeBtn"><span>✦</span>DeepSeek 分析稿件</button>
+          </div>
+          <div class="controls"><div class="control-block"><label>全篇情绪</label><div class="segmented" id="emotionControl"><button class="selected ai-choice" data-value="AI判断">AI判断</button><button data-value="自然">自然</button><button data-value="温柔">温柔</button><button data-value="开心">开心</button><button data-value="悲伤">悲伤</button><button data-value="讲故事">故事</button><button data-value="哄睡">哄睡</button></div></div><div class="control-block slider-block"><label>全篇表现力 <output id="styleValue">40</output></label><input id="styleSlider" type="range" min="0" max="100" value="40"></div><div class="control-block slider-block"><label>全篇语速 <output id="speedValue">100</output></label><input id="speedSlider" type="range" min="80" max="106" value="100"></div></div>
+          <div class="output-actions"><button class="primary" id="speakBtn"><span>▶</span>使用当前方案生成配音</button><button class="secondary" id="downloadBtn" disabled>↓ 下载音频</button></div>
           <div class="generation-flow hidden" id="generationFlow" aria-live="polite">
             <div class="flow-step" id="directorStep"><i>1</i><div><strong>DeepSeek 分析稿件</strong><span id="directorStepStatus">等待开始</span></div></div>
             <span class="flow-arrow">→</span>
             <div class="flow-step" id="localStep"><i>2</i><div><strong>本地生成音频</strong><span id="localStepStatus">等待开始</span></div></div>
           </div>
           <section class="reading-plan hidden" id="readingPlan" aria-live="polite">
-            <div class="reading-plan-head"><div><span class="panel-kicker">DEEPSEEK DIRECTOR</span><h3 id="readingPlanTitle">AI 朗读方案</h3></div><span class="plan-type" id="readingPlanType">—</span></div>
+            <div class="reading-plan-head"><div><span class="panel-kicker">DEEPSEEK DIRECTOR</span><h3 id="readingPlanTitle">AI 朗读方案</h3></div><div class="plan-head-status"><span class="plan-status" id="readingPlanStatus">AI 分析</span><span class="plan-type" id="readingPlanType">—</span></div></div>
             <p class="plan-summary" id="readingPlanSummary"></p>
             <div class="plan-meta" id="readingPlanMeta"></div>
             <div class="plan-segments" id="readingPlanSegments"></div>
